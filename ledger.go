@@ -1,3 +1,5 @@
+// Author: kevingeorge
+//
 // Package ledger implements a double-entry ledger with idempotent money movement.
 //
 // Design in one line: every transfer posts balanced entries that sum to zero

@@ -1,3 +1,5 @@
+// Author: kevingeorge
+//
 // Command server runs the ledger as a real service: a PostgreSQL-backed Service
 // exposed over REST and gRPC, with Prometheus metrics, and an in-process outbox
 // relay shipping transfer.posted events to Kafka.

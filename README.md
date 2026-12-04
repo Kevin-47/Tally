@@ -1,11 +1,11 @@
-# ledger
+<!-- Author: kevingeorge -->
+# Tally — Distributed Payments Ledger & Fraud Engine
 
 [![CI](https://github.com/mkmbhs/ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/mkmbhs/ledger/actions/workflows/ci.yml)
 
-A small, correct **wallet / payments ledger** in Go. It does the two things that
-make moving money hard — **transactional correctness** and **safe retries** —
-and it models the real payment lifecycle with **authorization holds**
-(`authorize → capture / void / expire`), not just instant transfers.
+**Author:** `kevingeorge`
+
+**Tally** is a production-grade payments platform built around a **transactional double-entry ledger** and a **real-time fraud detection engine** in Go. It solves the hardest parts of moving money — **transactional correctness**, **safe retries**, **authorization holds** (`authorize → capture / void / expire`), **pre-execution fraud scoring**, and **transactional outbox event publishing** — and serves as the payment core for the full **Tally** distributed checkout architecture.
 
 It is intentionally not a framework. It is a clear, tested core that shows how to
 move money without ever creating it, destroying it, double-applying a request, or
@@ -170,6 +170,76 @@ flowchart LR
     svc -.->|scraped| prom
 ```
 
+## Real-Time Fraud Detection Layer (`fraud/`)
+
+Before any `Transfer`, `Post`, or `Authorize` moves money or reserves funds, `ledger.Service` enriches the request with live account balances, destination balance, and entry history, and runs it through the `fraud.Engine` (`0–100` risk score → `allow` / `review` / `block`):
+
+- **Watchlists**: `blocklist_source` / `blocklist_destination` (immediate 100 block) and `allowlist` bypass.
+- **Account Drain & Mule Heuristics**: detects draining $\ge 90\%$ of available balance (`account_drain`), with heightened risk when targeting a `0`-balance destination account.
+- **Sliding-Window Velocity & Fan-Out**: tracks per-account transaction counts, cumulative volume, and distinct destination fan-out within a configurable window — **deduplicated on `IdempotencyKey`** so safe client retries never inflate velocity scores.
+- **Structuring & Anomaly Detection**: detects repeated near-threshold transactions (`structuring`) and statistical spikes relative to an account's historical average (`amount_anomaly`), plus `new_account_high_value`.
+- **Payment & Contextual Signals**: scores `high_risk_method`, `high_risk_category`, `geo_mismatch` (`Country` vs. `AccountCountry`), and `weekend_high_value`.
+- **Explainable Decisions & Safe Rollout**: every blocked transaction returns `ErrFraudBlocked` (`403 fraud_blocked` over REST with full `Assessment` signals; `codes.PermissionDenied` over gRPC) before any DB write occurs. Supports `FRAUD_DRY_RUN=true` for shadow-mode scoring.
+- **Pre-Check API & Metrics**: `POST /v1/fraud/evaluate` runs a dry-run risk assessment without moving funds, and Prometheus exports `ledger_fraud_evaluations_total`, `ledger_fraud_score`, and `ledger_fraud_rule_triggers_total`.
+
+## Target Architecture — Tally Platform
+
+Tally extends this payment + fraud core into an event-driven, multi-service checkout platform:
+
+```mermaid
+flowchart TB
+    client([Client]) --> gw["API Gateway<br/>Auth · SteadyFlow Rate Limiting · Idempotency-Key Check"]
+    gw --> order["Order Service<br/>(Orchestrated Saga)"]
+    gw --> inv["Inventory Service<br/>(TTL Reservations)"]
+    gw --> pay["Payment Service — Tally Core<br/>(Fraud Engine + Double-Entry Ledger)"]
+    gw --> notif["Notification Service<br/>(Email / SMS / Webhook)"]
+
+    order <--> kafka[["Kafka Event Backbone<br/>(Avro / JSON Schema Registry + DLQ)"]]
+    inv <--> kafka
+    pay <--> kafka
+    notif <--> kafka
+
+    order --- pg_o[("Order Postgres<br/>Saga State + Outbox")]
+    inv --- pg_i[("Inventory Postgres<br/>Stock + TTL + Outbox")]
+    pay --- pg_p[("Tally Postgres<br/>Accounts · Entries · Holds · Outbox")]
+    inv --- redis[("Redis<br/>Distributed Locks & Cache")]
+
+    order -.-> obs["OpenTelemetry → Grafana Tempo / Jaeger<br/>ClickHouse + Prometheus + Grafana"]
+    pay -.-> obs
+```
+
+### Orchestrated Saga & State Machine
+
+An orchestrator in the **Order Service** drives the distributed transaction (easier to reason about, debug, and trace than pure choreography):
+
+- **Happy Path**: `OrderCreated` → `StockReserved` → `PaymentAuthorized` *(fraud check passes)* → `PaymentCaptured` → `OrderConfirmed` → `NotificationSent`
+- **Persisted State Machine**: `PENDING → RESERVED → AUTHORIZED → CONFIRMED` (or `COMPENSATING → CANCELLED`), persisted in PostgreSQL so in-flight sagas survive crashes and resume on restart.
+- **Compensations**:
+  - **Fraud check rejects**: release stock, mark order `REJECTED`.
+  - **Authorization fails or times out**: release stock, mark order `PAYMENT_FAILED`.
+  - **Capture fails after authorization**: void the authorization hold, release stock.
+  - **Stock unavailable**: cancel order immediately (nothing to refund).
+
+### The "Advanced" Layer
+
+1. **Transactional Outbox Pattern**: State changes and domain events are written in the same DB transaction, drained to Kafka by a `FOR UPDATE SKIP LOCKED` relay (eliminating dual-write bugs).
+2. **Idempotent Consumers**: `processed_events` table per consumer + idempotency keys on all payment APIs so at-least-once delivery is safe under retries.
+3. **Inventory Reservations with TTL**: Stock reserved with an expiry (`SELECT ... FOR UPDATE SKIP LOCKED` / optimistic locking) so abandoned checkouts release stock automatically.
+4. **Retries, Backoff & Dead-Letter Topics**: Exponential-backoff retry topics + DLQ with a replay endpoint/tool.
+5. **Timeouts & Circuit Breakers**: Resilience4j around external payment provider calls (e.g., Stripe) with a fallback path.
+6. **Distributed Tracing**: OpenTelemetry `trace_id` propagated across HTTP and Kafka hops into Grafana Tempo / Jaeger, paired with ClickHouse analytics.
+7. **Ledger Reconciliation Job**: Scheduled job verifying ledger `entries` against order and payment states and flagging any mismatches.
+8. **Contract & Schema Management**: Versioned events using Avro / JSON Schema with a Schema Registry.
+
+## Execution Plan & Roadmap
+
+- [x] **Phase 1 — Tally Payment Core (`ledger` + `fraud`)**: Double-entry ledger, idempotent transfers & multi-leg postings, authorization holds (`authorize → capture / void / expire`), PostgreSQL `Store` + `ledgertest` conformance suite, transactional outbox + Kafka relay, Prometheus/Grafana, and real-time `fraud/` engine integrated into REST/gRPC.
+- [ ] **Phase 2 — Idempotent Consumers & DLQ**: Durable `processed_events` table, retry topics with exponential backoff, and dead-letter queue replay tooling.
+- [ ] **Phase 3 — Inventory Service**: Postgres-backed stock management with TTL reservations, `SELECT ... FOR UPDATE SKIP LOCKED` concurrency control, and Redis locks.
+- [ ] **Phase 4 — Order Service & Saga Orchestrator**: Persisted saga state machine (`PENDING → RESERVED → AUTHORIZED → CONFIRMED / COMPENSATING → CANCELLED`) with crash-recovery and compensation handlers.
+- [ ] **Phase 5 — API Gateway & Notification Service**: Auth, SteadyFlow rate limiting, gateway idempotency-key enforcement, and email/SMS/webhook notifications.
+- [ ] **Phase 6 — Observability, Reconciliation & Schemas**: OpenTelemetry end-to-end tracing (HTTP + Kafka), ClickHouse analytics, scheduled ledger reconciliation job, Resilience4j circuit breakers, and Schema Registry contracts.
+
 ## Running the full stack
 
 ```
@@ -216,6 +286,8 @@ already exports. No clicking required; the dashboard ships in
 
 ```
 ./                      package ledger: domain + the in-memory reference Store, and all the proofs
+fraud/                  real-time fraud detection engine (rules, sliding-window velocity, scoring)
+fraud-detection/        exploratory ML & feature-engineering notebooks driving the fraud heuristics
 ledgertest/             the store-agnostic conformance suite — import it to test your own Store
 postgres/               PostgreSQL Store (pgx, FOR UPDATE) + transactional outbox writes + integration tests
 internal/outbox/        the Kafka relay (FOR UPDATE SKIP LOCKED, at-least-once)
@@ -316,6 +388,8 @@ can point at your own store) rather than as documentation you have to trust.
   [`ledgertest`](ledgertest/) conformance suite.
 - [x] **v0.2.0** — multi-leg (n:n) postings, idempotency-key retention with the
   retry contract stated, outbox observability, and the provisioned dashboard.
+- [x] **v0.3.0** — real-time fraud detection layer (`fraud/`) integrated with
+  `ledger.Service`, REST (`/v1/fraud/evaluate`, `403 fraud_blocked`), gRPC, and Prometheus.
 
 ## License
 

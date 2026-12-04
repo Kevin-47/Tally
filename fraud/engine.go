@@ -1,3 +1,4 @@
+// Author: kevingeorge
 package fraud
 
 import (
