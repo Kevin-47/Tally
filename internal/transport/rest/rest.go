@@ -19,6 +19,7 @@ import (
 	"github.com/mkmbhs/ledger"
 	"github.com/mkmbhs/ledger/fraud"
 	"github.com/mkmbhs/ledger/internal/consumer"
+	"github.com/mkmbhs/ledger/inventory"
 )
 
 // DLQManager exposes Dead-Letter Queue inspection and replay operations to REST.
@@ -35,6 +36,13 @@ type HandlerOption func(*handler)
 func WithDLQManager(dlq DLQManager) HandlerOption {
 	return func(h *handler) {
 		h.dlq = dlq
+	}
+}
+
+// WithInventoryService enables the /v1/inventory endpoints.
+func WithInventoryService(inv *inventory.Service) HandlerOption {
+	return func(h *handler) {
+		h.inv = inv
 	}
 }
 
@@ -59,6 +67,13 @@ func NewHandler(svc *ledger.Service, opts ...HandlerOption) http.Handler {
 	mux.HandleFunc("GET /v1/dlq", h.listDLQ)
 	mux.HandleFunc("POST /v1/dlq/{id}/replay", h.replayDLQ)
 	mux.HandleFunc("POST /v1/dlq/{id}/discard", h.discardDLQ)
+	mux.HandleFunc("POST /v1/inventory/items", h.createInventoryItem)
+	mux.HandleFunc("GET /v1/inventory/items/{sku}", h.getInventoryItem)
+	mux.HandleFunc("POST /v1/inventory/reservations", h.reserveInventory)
+	mux.HandleFunc("GET /v1/inventory/reservations/{id}", h.getInventoryReservation)
+	mux.HandleFunc("POST /v1/inventory/reservations/{id}/commit", h.commitInventory)
+	mux.HandleFunc("POST /v1/inventory/reservations/{id}/release", h.releaseInventory)
+	mux.HandleFunc("POST /v1/inventory/expire", h.expireInventory)
 	mux.HandleFunc("GET /healthz", h.healthz)
 	return mux
 }
@@ -67,6 +82,7 @@ func NewHandler(svc *ledger.Service, opts ...HandlerOption) http.Handler {
 type handler struct {
 	svc *ledger.Service
 	dlq DLQManager
+	inv *inventory.Service
 }
 
 func (h *handler) createTransfer(w http.ResponseWriter, r *http.Request) {
@@ -323,6 +339,146 @@ func (h *handler) discardDLQ(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "discarded"})
 }
 
+func (h *handler) createInventoryItem(w http.ResponseWriter, r *http.Request) {
+	if h.inv == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "inventory service not configured", Code: "not_implemented"})
+		return
+	}
+	var body struct {
+		SKU   string `json:"sku"`
+		Name  string `json:"name"`
+		Total int64  `json:"total"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if err := h.inv.CreateItem(r.Context(), body.SKU, body.Name, body.Total); err != nil {
+		writeError(w, err)
+		return
+	}
+	it, err := h.inv.GetItem(r.Context(), body.SKU)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"sku":       it.SKU,
+		"name":      it.Name,
+		"total":     it.Total,
+		"reserved":  it.Reserved,
+		"available": it.Available(),
+		"version":   it.Version,
+	})
+}
+
+func (h *handler) getInventoryItem(w http.ResponseWriter, r *http.Request) {
+	if h.inv == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "inventory service not configured", Code: "not_implemented"})
+		return
+	}
+	it, err := h.inv.GetItem(r.Context(), r.PathValue("sku"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sku":       it.SKU,
+		"name":      it.Name,
+		"total":     it.Total,
+		"reserved":  it.Reserved,
+		"available": it.Available(),
+		"version":   it.Version,
+	})
+}
+
+func (h *handler) reserveInventory(w http.ResponseWriter, r *http.Request) {
+	if h.inv == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "inventory service not configured", Code: "not_implemented"})
+		return
+	}
+	var body struct {
+		IdempotencyKey string `json:"idempotency_key"`
+		OrderID        string `json:"order_id"`
+		SKU            string `json:"sku"`
+		Quantity       int64  `json:"quantity"`
+		TTLSeconds     int64  `json:"ttl_seconds"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	req := inventory.ReserveRequest{
+		IdempotencyKey: body.IdempotencyKey,
+		OrderID:        body.OrderID,
+		SKU:            body.SKU,
+		Quantity:       body.Quantity,
+	}
+	if body.TTLSeconds > 0 {
+		req.TTL = time.Duration(body.TTLSeconds) * time.Second
+	}
+	res, err := h.inv.Reserve(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"reservation": res})
+}
+
+func (h *handler) getInventoryReservation(w http.ResponseWriter, r *http.Request) {
+	if h.inv == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "inventory service not configured", Code: "not_implemented"})
+		return
+	}
+	res, ok, err := h.inv.GetReservation(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if !ok {
+		writeJSON(w, http.StatusNotFound, errorBody{Error: inventory.ErrReservationNotFound.Error(), Code: "reservation_not_found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reservation": res})
+}
+
+func (h *handler) commitInventory(w http.ResponseWriter, r *http.Request) {
+	if h.inv == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "inventory service not configured", Code: "not_implemented"})
+		return
+	}
+	res, err := h.inv.Commit(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reservation": res})
+}
+
+func (h *handler) releaseInventory(w http.ResponseWriter, r *http.Request) {
+	if h.inv == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "inventory service not configured", Code: "not_implemented"})
+		return
+	}
+	res, err := h.inv.Release(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reservation": res})
+}
+
+func (h *handler) expireInventory(w http.ResponseWriter, r *http.Request) {
+	if h.inv == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "inventory service not configured", Code: "not_implemented"})
+		return
+	}
+	n, err := h.inv.ExpireReservations(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"expired": n})
+}
+
 func (h *handler) healthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -402,6 +558,26 @@ func statusForError(err error) (int, string) {
 		return http.StatusBadRequest, "hold_expired"
 	case errors.Is(err, ledger.ErrFraudBlocked):
 		return http.StatusForbidden, "fraud_blocked"
+	case errors.Is(err, inventory.ErrItemNotFound):
+		return http.StatusNotFound, "item_not_found"
+	case errors.Is(err, inventory.ErrReservationNotFound):
+		return http.StatusNotFound, "reservation_not_found"
+	case errors.Is(err, inventory.ErrItemExists):
+		return http.StatusConflict, "item_exists"
+	case errors.Is(err, inventory.ErrIdempotencyConflict):
+		return http.StatusConflict, "idempotency_conflict"
+	case errors.Is(err, inventory.ErrInsufficientStock):
+		return http.StatusBadRequest, "insufficient_stock"
+	case errors.Is(err, inventory.ErrInvalidQuantity):
+		return http.StatusBadRequest, "invalid_quantity"
+	case errors.Is(err, inventory.ErrMissingSKU):
+		return http.StatusBadRequest, "missing_sku"
+	case errors.Is(err, inventory.ErrMissingIdempotencyKey):
+		return http.StatusBadRequest, "missing_idempotency_key"
+	case errors.Is(err, inventory.ErrReservationNotActive):
+		return http.StatusBadRequest, "reservation_not_active"
+	case errors.Is(err, inventory.ErrReservationExpired):
+		return http.StatusBadRequest, "reservation_expired"
 	default:
 		return http.StatusInternalServerError, "internal"
 	}
