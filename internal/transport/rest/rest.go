@@ -20,6 +20,7 @@ import (
 	"github.com/mkmbhs/ledger/fraud"
 	"github.com/mkmbhs/ledger/internal/consumer"
 	"github.com/mkmbhs/ledger/inventory"
+	"github.com/mkmbhs/ledger/order"
 )
 
 // DLQManager exposes Dead-Letter Queue inspection and replay operations to REST.
@@ -43,6 +44,13 @@ func WithDLQManager(dlq DLQManager) HandlerOption {
 func WithInventoryService(inv *inventory.Service) HandlerOption {
 	return func(h *handler) {
 		h.inv = inv
+	}
+}
+
+// WithOrderOrchestrator enables the /v1/orders saga endpoints.
+func WithOrderOrchestrator(ord *order.Orchestrator) HandlerOption {
+	return func(h *handler) {
+		h.ord = ord
 	}
 }
 
@@ -74,6 +82,9 @@ func NewHandler(svc *ledger.Service, opts ...HandlerOption) http.Handler {
 	mux.HandleFunc("POST /v1/inventory/reservations/{id}/commit", h.commitInventory)
 	mux.HandleFunc("POST /v1/inventory/reservations/{id}/release", h.releaseInventory)
 	mux.HandleFunc("POST /v1/inventory/expire", h.expireInventory)
+	mux.HandleFunc("POST /v1/orders", h.placeOrder)
+	mux.HandleFunc("GET /v1/orders/{id}", h.getOrder)
+	mux.HandleFunc("POST /v1/orders/recover", h.recoverOrders)
 	mux.HandleFunc("GET /healthz", h.healthz)
 	return mux
 }
@@ -83,6 +94,7 @@ type handler struct {
 	svc *ledger.Service
 	dlq DLQManager
 	inv *inventory.Service
+	ord *order.Orchestrator
 }
 
 func (h *handler) createTransfer(w http.ResponseWriter, r *http.Request) {
@@ -479,6 +491,80 @@ func (h *handler) expireInventory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]int{"expired": n})
 }
 
+func (h *handler) placeOrder(w http.ResponseWriter, r *http.Request) {
+	if h.ord == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "order orchestrator not configured", Code: "not_implemented"})
+		return
+	}
+	var body struct {
+		IdempotencyKey        string            `json:"idempotency_key"`
+		CustomerAccountID     string            `json:"customer_account_id"`
+		MerchantAccountID     string            `json:"merchant_account_id"`
+		SKU                   string            `json:"sku"`
+		Quantity              int64             `json:"quantity"`
+		Amount                int64             `json:"amount"`
+		Currency              string            `json:"currency"`
+		ReservationTTLSeconds int64             `json:"reservation_ttl_seconds"`
+		Metadata              *fraudMetadataDTO `json:"metadata,omitempty"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	req := order.CreateOrderRequest{
+		IdempotencyKey:    body.IdempotencyKey,
+		CustomerAccountID: body.CustomerAccountID,
+		MerchantAccountID: body.MerchantAccountID,
+		SKU:               body.SKU,
+		Quantity:          body.Quantity,
+		Amount:            body.Amount,
+		Currency:          body.Currency,
+		Metadata:          body.Metadata.toDomain(),
+	}
+	if body.ReservationTTLSeconds > 0 {
+		req.ReservationTTL = time.Duration(body.ReservationTTLSeconds) * time.Second
+	}
+	ord, steps, err := h.ord.PlaceOrder(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	status := http.StatusCreated
+	if ord.Status != order.StatusConfirmed {
+		status = http.StatusUnprocessableEntity
+	}
+	writeJSON(w, status, map[string]any{"order": ord, "steps": steps})
+}
+
+func (h *handler) getOrder(w http.ResponseWriter, r *http.Request) {
+	if h.ord == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "order orchestrator not configured", Code: "not_implemented"})
+		return
+	}
+	ord, steps, ok, err := h.ord.GetOrder(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if !ok {
+		writeJSON(w, http.StatusNotFound, errorBody{Error: order.ErrOrderNotFound.Error(), Code: "order_not_found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"order": ord, "steps": steps})
+}
+
+func (h *handler) recoverOrders(w http.ResponseWriter, r *http.Request) {
+	if h.ord == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "order orchestrator not configured", Code: "not_implemented"})
+		return
+	}
+	resumed, err := h.ord.ResumeInFlight(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"resumed": resumed})
+}
+
 func (h *handler) healthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -578,6 +664,13 @@ func statusForError(err error) (int, string) {
 		return http.StatusBadRequest, "reservation_not_active"
 	case errors.Is(err, inventory.ErrReservationExpired):
 		return http.StatusBadRequest, "reservation_expired"
+	case errors.Is(err, order.ErrOrderNotFound):
+		return http.StatusNotFound, "order_not_found"
+	case errors.Is(err, order.ErrIdempotencyConflict):
+		return http.StatusConflict, "idempotency_conflict"
+	case errors.Is(err, order.ErrMissingIdempotencyKey),
+		errors.Is(err, order.ErrInvalidOrder):
+		return http.StatusBadRequest, "invalid_order"
 	default:
 		return http.StatusInternalServerError, "internal"
 	}

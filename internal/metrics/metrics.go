@@ -124,6 +124,13 @@ var (
 			Help: "Total inventory reservations released by TTL expiry.",
 		},
 	)
+	ordersTotal = factory.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "ledger_orders_total",
+			Help: "Total orchestrated orders by terminal saga status.",
+		},
+		[]string{"status"},
+	)
 )
 
 // Handler returns the /metrics endpoint that exposes the private registry.
@@ -173,6 +180,11 @@ func AddInventoryExpired(n int) {
 	if n > 0 {
 		inventoryExpired.Add(float64(n))
 	}
+}
+
+// RecordOrderStatus counts an order's saga outcome.
+func RecordOrderStatus(status string) {
+	ordersTotal.WithLabelValues(status).Inc()
 }
 
 // HTTPMiddleware wraps next, counting every request and observing its latency,
