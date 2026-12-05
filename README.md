@@ -235,7 +235,7 @@ An orchestrator in the **Order Service** drives the distributed transaction (eas
 
 - [x] **Phase 1 — Tally Payment Core (`ledger` + `fraud`)**: Double-entry ledger, idempotent transfers & multi-leg postings, authorization holds (`authorize → capture / void / expire`), PostgreSQL `Store` + `ledgertest` conformance suite, transactional outbox + Kafka relay, Prometheus/Grafana, and real-time `fraud/` engine integrated into REST/gRPC.
 - [x] **Phase 2 — Idempotent Consumers & DLQ**: Durable `processed_events` and `dlq_events` tables (`migrations/0006_consumer_dlq.sql`), exponential-backoff retry processor (`internal/consumer/`), Kafka `.dlq` publishing, and REST inspection/replay/discard endpoints (`/v1/dlq`, `/v1/dlq/{id}/replay`, `/v1/dlq/{id}/discard`).
-- [ ] **Phase 3 — Inventory Service**: Postgres-backed stock management with TTL reservations, `SELECT ... FOR UPDATE SKIP LOCKED` concurrency control, and Redis locks.
+- [x] **Phase 3 — Inventory Service**: Postgres-backed stock management (`inventory/`, `migrations/0007_inventory.sql`) with TTL reservations, `SELECT ... FOR UPDATE` oversell prevention, `FOR UPDATE SKIP LOCKED` background expiry sweeper, transactional outbox events (`stock.*`), and REST API (`/v1/inventory/...`).
 - [ ] **Phase 4 — Order Service & Saga Orchestrator**: Persisted saga state machine (`PENDING → RESERVED → AUTHORIZED → CONFIRMED / COMPENSATING → CANCELLED`) with crash-recovery and compensation handlers.
 - [ ] **Phase 5 — API Gateway & Notification Service**: Auth, SteadyFlow rate limiting, gateway idempotency-key enforcement, and email/SMS/webhook notifications.
 - [ ] **Phase 6 — Observability, Reconciliation & Schemas**: OpenTelemetry end-to-end tracing (HTTP + Kafka), ClickHouse analytics, scheduled ledger reconciliation job, Resilience4j circuit breakers, and Schema Registry contracts.
@@ -287,6 +287,7 @@ already exports. No clicking required; the dashboard ships in
 ```
 ./                      package ledger: domain + the in-memory reference Store, and all the proofs
 fraud/                  real-time fraud detection engine (rules, sliding-window velocity, scoring)
+inventory/              stock management with TTL reservations, FOR UPDATE SKIP LOCKED expiry, and outbox events
 fraud-detection/        exploratory ML & feature-engineering notebooks driving the fraud heuristics
 ledgertest/             the store-agnostic conformance suite — import it to test your own Store
 postgres/               PostgreSQL Store (pgx, FOR UPDATE) + transactional outbox writes + integration tests
@@ -393,6 +394,7 @@ can point at your own store) rather than as documentation you have to trust.
   `ledger.Service`, REST (`/v1/fraud/evaluate`, `403 fraud_blocked`), gRPC, and Prometheus.
 - [x] **v0.4.0** — idempotent Kafka consumer (`internal/consumer/`) with durable
   `processed_events`, exponential-backoff retries, DLQ persistence + `.dlq` topic, and REST replay/discard endpoints.
+- [x] **v0.5.0** — inventory service (`inventory/`) with TTL reservations, concurrent oversell prevention, background expiry sweeper, `stock.*` outbox events, and REST endpoints.
 
 ## License
 

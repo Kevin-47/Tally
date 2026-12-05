@@ -11,6 +11,7 @@ import (
 	"github.com/mkmbhs/ledger"
 	"github.com/mkmbhs/ledger/fraud"
 	"github.com/mkmbhs/ledger/internal/consumer"
+	"github.com/mkmbhs/ledger/inventory"
 )
 
 // newServer returns a live test server wrapping a fresh in-memory ledger.
@@ -393,5 +394,39 @@ func TestDLQ_ListReplayDiscard(t *testing.T) {
 
 	if code := do(t, http.MethodPost, srv.URL+"/v1/dlq/"+rec.ID+"/discard", nil, nil); code != http.StatusOK {
 		t.Fatalf("discard dlq: status=%d, want 200", code)
+	}
+}
+
+func TestInventory_RESTLifecycle(t *testing.T) {
+	inv := inventory.New(inventory.NewMemStore())
+	srv := httptest.NewServer(NewHandler(ledger.New(ledger.NewMemStore()), WithInventoryService(inv)))
+	t.Cleanup(srv.Close)
+
+	if code := do(t, http.MethodPost, srv.URL+"/v1/inventory/items", map[string]any{
+		"sku": "TALLY-1", "name": "Demo Item", "total": 10,
+	}, nil); code != http.StatusCreated {
+		t.Fatalf("create item: status=%d, want 201", code)
+	}
+
+	var resResp struct {
+		Reservation inventory.Reservation `json:"reservation"`
+	}
+	if code := do(t, http.MethodPost, srv.URL+"/v1/inventory/reservations", map[string]any{
+		"idempotency_key": "inv-k1", "order_id": "ord-1", "sku": "TALLY-1", "quantity": 4, "ttl_seconds": 60,
+	}, &resResp); code != http.StatusCreated || resResp.Reservation.Status != inventory.StatusReserved {
+		t.Fatalf("reserve: status=%d res=%+v", code, resResp.Reservation)
+	}
+
+	if code := do(t, http.MethodPost, srv.URL+"/v1/inventory/reservations/"+resResp.Reservation.ID+"/commit", nil, &resResp); code != http.StatusOK || resResp.Reservation.Status != inventory.StatusCommitted {
+		t.Fatalf("commit: status=%d res=%+v", code, resResp.Reservation)
+	}
+
+	var itemResp struct {
+		Total     int64 `json:"total"`
+		Reserved  int64 `json:"reserved"`
+		Available int64 `json:"available"`
+	}
+	if code := do(t, http.MethodGet, srv.URL+"/v1/inventory/items/TALLY-1", nil, &itemResp); code != http.StatusOK || itemResp.Total != 6 || itemResp.Available != 6 {
+		t.Fatalf("get item: status=%d item=%+v", code, itemResp)
 	}
 }

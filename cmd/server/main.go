@@ -34,6 +34,7 @@ import (
 	"github.com/mkmbhs/ledger/internal/outbox"
 	"github.com/mkmbhs/ledger/internal/transport/grpcsvc"
 	"github.com/mkmbhs/ledger/internal/transport/rest"
+	"github.com/mkmbhs/ledger/inventory"
 	"github.com/mkmbhs/ledger/migrations"
 	"github.com/mkmbhs/ledger/postgres"
 )
@@ -58,6 +59,9 @@ type config struct {
 	fraudReviewThreshold int
 	fraudBlockThreshold  int
 	fraudBlocklist       []string
+
+	// Inventory TTL expiry sweeper interval (0 disables).
+	inventoryExpireEvery time.Duration
 }
 
 func loadConfig() config {
@@ -86,6 +90,8 @@ func loadConfig() config {
 		fraudReviewThreshold: envInt("FRAUD_REVIEW_THRESHOLD", 50),
 		fraudBlockThreshold:  envInt("FRAUD_BLOCK_THRESHOLD", 75),
 		fraudBlocklist:       blocklist,
+
+		inventoryExpireEvery: envDuration("INVENTORY_EXPIRE_INTERVAL", 5*time.Second),
 	}
 }
 
@@ -209,10 +215,14 @@ func run() error {
 	dlqStore := consumer.NewPGStore(pool)
 	dlqMgr := &serverDLQManager{store: dlqStore, pub: pub}
 
+	// Inventory service + background TTL expiry sweeper.
+	invSvc := inventory.New(inventory.NewPGStore(pool))
+	invDone := startInventoryExpirer(ctx, invSvc, cfg.inventoryExpireEvery)
+
 	// HTTP: /metrics plus the REST API wrapped in the metrics middleware.
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", metrics.Handler())
-	mux.Handle("/", metrics.HTTPMiddleware(rest.NewHandler(svc, rest.WithDLQManager(dlqMgr))))
+	mux.Handle("/", metrics.HTTPMiddleware(rest.NewHandler(svc, rest.WithDLQManager(dlqMgr), rest.WithInventoryService(invSvc))))
 	httpSrv := &http.Server{Addr: cfg.httpAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
 	// gRPC with the metrics interceptor.
@@ -253,6 +263,7 @@ func run() error {
 	grpcSrv.GracefulStop()
 	<-relayDone // the relay loop stops when ctx is cancelled
 	<-pruneDone
+	<-invDone
 	log.Println("stopped cleanly")
 	return nil
 }
@@ -311,6 +322,34 @@ func (d *serverDLQManager) ReplayDLQ(ctx context.Context, id string) (consumer.D
 
 func (d *serverDLQManager) DiscardDLQ(ctx context.Context, id string) error {
 	return d.store.MarkDLQStatus(ctx, id, consumer.DLQDiscarded)
+}
+
+func startInventoryExpirer(ctx context.Context, svc *inventory.Service, every time.Duration) <-chan struct{} {
+	done := make(chan struct{})
+	if every <= 0 {
+		close(done)
+		return done
+	}
+	go func() {
+		defer close(done)
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				n, err := svc.ExpireReservations(context.Background())
+				if err != nil {
+					log.Printf("inventory expire: %v", err)
+				} else if n > 0 {
+					metrics.AddInventoryExpired(n)
+					log.Printf("inventory: expired %d stale reservation(s)", n)
+				}
+			}
+		}
+	}()
+	return done
 }
 
 // startPruner applies the retention policy on a ticker until ctx is cancelled,
