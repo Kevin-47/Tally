@@ -9,18 +9,43 @@
 package rest
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/mkmbhs/ledger"
 	"github.com/mkmbhs/ledger/fraud"
+	"github.com/mkmbhs/ledger/internal/consumer"
 )
 
+// DLQManager exposes Dead-Letter Queue inspection and replay operations to REST.
+type DLQManager interface {
+	ListDLQ(ctx context.Context, status consumer.DLQStatus, limit int) ([]consumer.DLQRecord, error)
+	ReplayDLQ(ctx context.Context, id string) (consumer.DLQRecord, error)
+	DiscardDLQ(ctx context.Context, id string) error
+}
+
+// HandlerOption configures optional REST endpoints on NewHandler.
+type HandlerOption func(*handler)
+
+// WithDLQManager enables the /v1/dlq inspection and replay endpoints.
+func WithDLQManager(dlq DLQManager) HandlerOption {
+	return func(h *handler) {
+		h.dlq = dlq
+	}
+}
+
 // NewHandler returns an http.Handler routing the ledger HTTP API to svc.
-func NewHandler(svc *ledger.Service) http.Handler {
+func NewHandler(svc *ledger.Service, opts ...HandlerOption) http.Handler {
 	h := &handler{svc: svc}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/transfers", h.createTransfer)
 	mux.HandleFunc("POST /v1/postings", h.createPosting)
@@ -31,12 +56,18 @@ func NewHandler(svc *ledger.Service) http.Handler {
 	mux.HandleFunc("GET /v1/accounts/{id}/entries", h.getEntries)
 	mux.HandleFunc("POST /v1/accounts", h.createAccount)
 	mux.HandleFunc("POST /v1/fraud/evaluate", h.evaluateFraud)
+	mux.HandleFunc("GET /v1/dlq", h.listDLQ)
+	mux.HandleFunc("POST /v1/dlq/{id}/replay", h.replayDLQ)
+	mux.HandleFunc("POST /v1/dlq/{id}/discard", h.discardDLQ)
 	mux.HandleFunc("GET /healthz", h.healthz)
 	return mux
 }
 
 // handler binds the Service to the HTTP routes. It holds no state of its own.
-type handler struct{ svc *ledger.Service }
+type handler struct {
+	svc *ledger.Service
+	dlq DLQManager
+}
 
 func (h *handler) createTransfer(w http.ResponseWriter, r *http.Request) {
 	var body struct {
@@ -234,6 +265,62 @@ func (h *handler) evaluateFraud(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"assessment": assessment})
+}
+
+func (h *handler) listDLQ(w http.ResponseWriter, r *http.Request) {
+	if h.dlq == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "dlq manager not configured", Code: "not_implemented"})
+		return
+	}
+	status := consumer.DLQStatus(r.URL.Query().Get("status"))
+	limit := 100
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	records, err := h.dlq.ListDLQ(r.Context(), status, limit)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if records == nil {
+		records = []consumer.DLQRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"dlq_events": records})
+}
+
+func (h *handler) replayDLQ(w http.ResponseWriter, r *http.Request) {
+	if h.dlq == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "dlq manager not configured", Code: "not_implemented"})
+		return
+	}
+	rec, err := h.dlq.ReplayDLQ(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, consumer.ErrDLQNotFound) {
+			writeJSON(w, http.StatusNotFound, errorBody{Error: err.Error(), Code: "dlq_not_found"})
+			return
+		}
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"dlq_event": rec})
+}
+
+func (h *handler) discardDLQ(w http.ResponseWriter, r *http.Request) {
+	if h.dlq == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "dlq manager not configured", Code: "not_implemented"})
+		return
+	}
+	if err := h.dlq.DiscardDLQ(r.Context(), r.PathValue("id")); err != nil {
+		if errors.Is(err, consumer.ErrDLQNotFound) {
+			writeJSON(w, http.StatusNotFound, errorBody{Error: err.Error(), Code: "dlq_not_found"})
+			return
+		}
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "discarded"})
 }
 
 func (h *handler) healthz(w http.ResponseWriter, _ *http.Request) {

@@ -29,6 +29,7 @@ import (
 
 	"github.com/mkmbhs/ledger"
 	"github.com/mkmbhs/ledger/fraud"
+	"github.com/mkmbhs/ledger/internal/consumer"
 	"github.com/mkmbhs/ledger/internal/metrics"
 	"github.com/mkmbhs/ledger/internal/outbox"
 	"github.com/mkmbhs/ledger/internal/transport/grpcsvc"
@@ -203,10 +204,15 @@ func run() error {
 		pruneDone = closed
 	}
 
+	// DLQ manager: lets operators inspect, replay (re-publishing to Kafka), or
+	// discard dead-lettered events via REST.
+	dlqStore := consumer.NewPGStore(pool)
+	dlqMgr := &serverDLQManager{store: dlqStore, pub: pub}
+
 	// HTTP: /metrics plus the REST API wrapped in the metrics middleware.
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", metrics.Handler())
-	mux.Handle("/", metrics.HTTPMiddleware(rest.NewHandler(svc)))
+	mux.Handle("/", metrics.HTTPMiddleware(rest.NewHandler(svc, rest.WithDLQManager(dlqMgr))))
 	httpSrv := &http.Server{Addr: cfg.httpAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
 	// gRPC with the metrics interceptor.
@@ -274,6 +280,37 @@ func (m *meteredFraudChecker) Evaluate(ctx context.Context, tx fraud.Transaction
 
 func (m *meteredFraudChecker) Record(tx fraud.TransactionContext) {
 	m.engine.Record(tx)
+}
+
+type serverDLQManager struct {
+	store *consumer.PGStore
+	pub   outbox.Publisher
+}
+
+func (d *serverDLQManager) ListDLQ(ctx context.Context, status consumer.DLQStatus, limit int) ([]consumer.DLQRecord, error) {
+	return d.store.ListDLQ(ctx, status, limit)
+}
+
+func (d *serverDLQManager) ReplayDLQ(ctx context.Context, id string) (consumer.DLQRecord, error) {
+	proc := consumer.NewProcessor(d.store, func(ctx context.Context, msg consumer.Message) error {
+		return d.pub.Publish(ctx, outbox.Event{
+			ID:          msg.EventID,
+			EventType:   msg.EventType,
+			AggregateID: msg.AggregateID,
+			Payload:     msg.Payload,
+		})
+	})
+	rec, err := proc.ReplayDLQ(ctx, id)
+	if err != nil {
+		metrics.RecordDLQReplay("error")
+		return rec, err
+	}
+	metrics.RecordDLQReplay("success")
+	return rec, nil
+}
+
+func (d *serverDLQManager) DiscardDLQ(ctx context.Context, id string) error {
+	return d.store.MarkDLQStatus(ctx, id, consumer.DLQDiscarded)
 }
 
 // startPruner applies the retention policy on a ticker until ctx is cancelled,
@@ -344,30 +381,62 @@ func startRelay(ctx context.Context, relay *outbox.Relay, pool *pgxpool.Pool, ev
 	return done
 }
 
-// migrate applies the embedded schema once. It is a no-op if the schema is
-// already present (so restarts against a persistent volume are safe). A real
-// deployment would use a versioned migration tool; this keeps the demo
-// self-contained.
+// migrate applies embedded SQL migrations in filename order, tracking applied
+// files in schema_migrations so incremental migrations (e.g. 0006+) apply
+// cleanly even against an existing database volume.
 func migrate(ctx context.Context, pool *pgxpool.Pool) error {
-	var present *string
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.accounts')`).Scan(&present); err != nil {
+	if _, err := pool.Exec(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			filename   TEXT PRIMARY KEY,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		)`); err != nil {
 		return err
 	}
-	if present != nil {
-		log.Println("schema already present, skipping migrations")
-		return nil
+
+	// If accounts already exists from before schema_migrations was introduced,
+	// mark 0001..0005 as already applied so we only run newer migrations.
+	var accountsPresent *string
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.accounts')`).Scan(&accountsPresent); err != nil {
+		return err
 	}
+	if accountsPresent != nil {
+		for _, legacy := range []string{
+			"0001_init.sql",
+			"0002_outbox.sql",
+			"0003_entries_must_balance.sql",
+			"0004_multi_leg_postings.sql",
+			"0005_retention.sql",
+		} {
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO schema_migrations (filename) VALUES ($1)
+				ON CONFLICT (filename) DO NOTHING`, legacy); err != nil {
+				return err
+			}
+		}
+	}
+
 	files, err := fs.Glob(migrations.FS, "*.sql")
 	if err != nil {
 		return err
 	}
 	sort.Strings(files)
 	for _, f := range files {
+		var applied bool
+		if err := pool.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE filename = $1)`, f).Scan(&applied); err != nil {
+			return err
+		}
+		if applied {
+			continue
+		}
 		sql, err := migrations.FS.ReadFile(f)
 		if err != nil {
 			return err
 		}
 		if _, err := pool.Exec(ctx, string(sql)); err != nil {
+			return err
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations (filename) VALUES ($1)`, f); err != nil {
 			return err
 		}
 		log.Printf("applied migration %s", f)

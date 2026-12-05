@@ -97,6 +97,20 @@ var (
 		},
 		[]string{"rule"},
 	)
+	consumerEvents = factory.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "ledger_consumer_events_total",
+			Help: "Total Kafka consumer events by outcome (processed, duplicate, dlq).",
+		},
+		[]string{"status"},
+	)
+	dlqReplays = factory.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "ledger_dlq_replays_total",
+			Help: "Total DLQ replay attempts by outcome (success, error).",
+		},
+		[]string{"outcome"},
+	)
 )
 
 // Handler returns the /metrics endpoint that exposes the private registry.
@@ -124,6 +138,16 @@ func RecordFraudEvaluation(operation, decision string, score int, ruleIDs []stri
 	for _, r := range ruleIDs {
 		fraudRuleTriggers.WithLabelValues(r).Inc()
 	}
+}
+
+// RecordConsumerEvent counts a consumer processing outcome.
+func RecordConsumerEvent(status string) {
+	consumerEvents.WithLabelValues(status).Inc()
+}
+
+// RecordDLQReplay counts a DLQ replay attempt outcome.
+func RecordDLQReplay(outcome string) {
+	dlqReplays.WithLabelValues(outcome).Inc()
 }
 
 // HTTPMiddleware wraps next, counting every request and observing its latency,

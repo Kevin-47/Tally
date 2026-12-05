@@ -29,12 +29,16 @@ import (
 	"encoding/json"
 	"flag"
 	"log"
+	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/segmentio/kafka-go"
+
+	"github.com/mkmbhs/ledger/internal/consumer"
 )
 
 // transferEvent mirrors the JSON the producer writes as the message value. The
@@ -56,8 +60,14 @@ type transferEvent struct {
 func main() {
 	brokers := flag.String("brokers", "localhost:9092", "comma-separated Kafka bootstrap brokers")
 	topic := flag.String("topic", "ledger.transfers", "topic to consume transfer events from")
+	dlqTopic := flag.String("dlq-topic", "", "dead-letter topic (defaults to <topic>.dlq)")
 	group := flag.String("group", "ledger-example-consumer", "consumer group id (commits offsets)")
+	dsn := flag.String("dsn", os.Getenv("DATABASE_URL"), "optional Postgres DSN for durable processed_events & dlq_events")
 	flag.Parse()
+
+	if *dlqTopic == "" {
+		*dlqTopic = *topic + ".dlq"
+	}
 
 	// Cancel the context on Ctrl-C / SIGTERM so the read loop unblocks and we can
 	// close the reader cleanly. signal.NotifyContext restores default signal
@@ -65,10 +75,41 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	brokerList := strings.Split(*brokers, ",")
+
+	var store consumer.Store = consumer.NewMemStore()
+	if *dsn != "" {
+		pool, err := pgxpool.New(ctx, *dsn)
+		if err != nil {
+			log.Fatalf("connect postgres: %v", err)
+		}
+		defer pool.Close()
+		store = consumer.NewPGStore(pool)
+		log.Printf("using durable Postgres store for processed_events & dlq_events")
+	}
+
+	dlqPub := consumer.NewKafkaDLQPublisher(brokerList, *dlqTopic)
+	defer func() { _ = dlqPub.Close() }()
+
+	proc := consumer.NewProcessor(
+		store,
+		func(_ context.Context, m consumer.Message) error {
+			var t transferEvent
+			if err := json.Unmarshal(m.Payload, &t); err != nil {
+				return err
+			}
+			log.Printf("[%s] id=%s %d %s %s -> %s (event_id=%s)",
+				m.EventType, short(t.ID), t.Amount, t.Currency,
+				short(t.FromAccountID), short(t.ToAccountID), short(m.EventID))
+			return nil
+		},
+		consumer.WithDLQPublisher(dlqPub),
+	)
+
 	// GroupID turns on consumer-group semantics: the broker assigns partitions and
 	// ReadMessage auto-commits offsets, so a restart resumes where we left off.
 	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers: strings.Split(*brokers, ","),
+		Brokers: brokerList,
 		Topic:   *topic,
 		GroupID: *group,
 	})
@@ -78,18 +119,10 @@ func main() {
 		}
 	}()
 
-	log.Printf("consuming topic %q from %s as group %q (Ctrl-C to stop)",
-		*topic, *brokers, *group)
+	log.Printf("consuming topic %q (dlq=%q) from %s as group %q (Ctrl-C to stop)",
+		*topic, *dlqTopic, *brokers, *group)
 
-	// At-least-once delivery means redeliveries happen (a relay crash between
-	// publishing and stamping, a group rebalance). The event_id header is the
-	// dedupe key: ids already processed are skipped. An in-memory set is enough
-	// for a demo — committed offsets keep a restart from replaying far back — a
-	// real consumer would track processed ids in its own durable store (or make
-	// its processing an idempotent upsert keyed on the id).
-	seen := make(map[string]bool)
-
-	var consumed, duplicates int
+	var consumed, duplicates, dlqCount int
 	for {
 		// ReadMessage blocks until a message arrives or ctx is cancelled. On
 		// cancellation it returns ctx.Err(), which breaks the loop for shutdown.
@@ -106,34 +139,31 @@ func main() {
 		eventType := header(msg.Headers, "event_type")
 		eventID := header(msg.Headers, "event_id")
 
-		if eventID != "" && seen[eventID] {
+		res, err := proc.Process(ctx, consumer.Message{
+			EventID:       eventID,
+			ConsumerGroup: *group,
+			Topic:         *topic,
+			EventType:     eventType,
+			AggregateID:   string(msg.Key),
+			Payload:       msg.Value,
+		})
+		if err != nil {
+			log.Printf("process error (event_id=%s): %v", short(eventID), err)
+			continue
+		}
+		switch res.Status {
+		case consumer.StatusProcessed:
+			consumed++
+		case consumer.StatusDuplicate:
 			duplicates++
 			log.Printf("duplicate delivery skipped (event_id=%s)", short(eventID))
-			continue
+		case consumer.StatusDLQ:
+			dlqCount++
+			log.Printf("routed to DLQ (event_id=%s attempts=%d): %v", short(eventID), res.Attempts, res.Err)
 		}
-
-		var t transferEvent
-		if err := json.Unmarshal(msg.Value, &t); err != nil {
-			// Malformed payload: report and move on. The offset still commits, so a
-			// poison message can't wedge the group — fine for a demo, whereas a real
-			// consumer would route it to a dead-letter topic.
-			log.Printf("skipping malformed message (key=%s event_id=%s): %v",
-				string(msg.Key), eventID, err)
-			continue
-		}
-
-		// One clean line per event, e.g.:
-		// [transfer.posted] id=9cb2f1a0 250 USD 3f8e... -> a17c... (event_id=c33b...)
-		log.Printf("[%s] id=%s %d %s %s -> %s (event_id=%s)",
-			eventType, short(t.ID), t.Amount, t.Currency,
-			short(t.FromAccountID), short(t.ToAccountID), short(eventID))
-		if eventID != "" {
-			seen[eventID] = true // mark processed only after handling succeeded
-		}
-		consumed++
 	}
 
-	log.Printf("shutting down: consumed %d events, skipped %d duplicates", consumed, duplicates)
+	log.Printf("shutting down: consumed=%d duplicates=%d dlq=%d", consumed, duplicates, dlqCount)
 }
 
 // header returns the value of the first header with the given key, or "" if
