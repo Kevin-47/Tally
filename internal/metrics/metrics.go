@@ -111,6 +111,19 @@ var (
 		},
 		[]string{"outcome"},
 	)
+	inventoryActions = factory.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "ledger_inventory_reservations_total",
+			Help: "Total inventory reservation actions by action and outcome.",
+		},
+		[]string{"action", "outcome"},
+	)
+	inventoryExpired = factory.NewCounter(
+		prometheus.CounterOpts{
+			Name: "ledger_inventory_expired_total",
+			Help: "Total inventory reservations released by TTL expiry.",
+		},
+	)
 )
 
 // Handler returns the /metrics endpoint that exposes the private registry.
@@ -148,6 +161,18 @@ func RecordConsumerEvent(status string) {
 // RecordDLQReplay counts a DLQ replay attempt outcome.
 func RecordDLQReplay(outcome string) {
 	dlqReplays.WithLabelValues(outcome).Inc()
+}
+
+// RecordInventoryAction counts an inventory reservation action outcome.
+func RecordInventoryAction(action, outcome string) {
+	inventoryActions.WithLabelValues(action, outcome).Inc()
+}
+
+// AddInventoryExpired counts reservations released by TTL expiry.
+func AddInventoryExpired(n int) {
+	if n > 0 {
+		inventoryExpired.Add(float64(n))
+	}
 }
 
 // HTTPMiddleware wraps next, counting every request and observing its latency,
