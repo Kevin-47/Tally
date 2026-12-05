@@ -234,7 +234,7 @@ An orchestrator in the **Order Service** drives the distributed transaction (eas
 ## Execution Plan & Roadmap
 
 - [x] **Phase 1 — Tally Payment Core (`ledger` + `fraud`)**: Double-entry ledger, idempotent transfers & multi-leg postings, authorization holds (`authorize → capture / void / expire`), PostgreSQL `Store` + `ledgertest` conformance suite, transactional outbox + Kafka relay, Prometheus/Grafana, and real-time `fraud/` engine integrated into REST/gRPC.
-- [ ] **Phase 2 — Idempotent Consumers & DLQ**: Durable `processed_events` table, retry topics with exponential backoff, and dead-letter queue replay tooling.
+- [x] **Phase 2 — Idempotent Consumers & DLQ**: Durable `processed_events` and `dlq_events` tables (`migrations/0006_consumer_dlq.sql`), exponential-backoff retry processor (`internal/consumer/`), Kafka `.dlq` publishing, and REST inspection/replay/discard endpoints (`/v1/dlq`, `/v1/dlq/{id}/replay`, `/v1/dlq/{id}/discard`).
 - [ ] **Phase 3 — Inventory Service**: Postgres-backed stock management with TTL reservations, `SELECT ... FOR UPDATE SKIP LOCKED` concurrency control, and Redis locks.
 - [ ] **Phase 4 — Order Service & Saga Orchestrator**: Persisted saga state machine (`PENDING → RESERVED → AUTHORIZED → CONFIRMED / COMPENSATING → CANCELLED`) with crash-recovery and compensation handlers.
 - [ ] **Phase 5 — API Gateway & Notification Service**: Auth, SteadyFlow rate limiting, gateway idempotency-key enforcement, and email/SMS/webhook notifications.
@@ -291,6 +291,7 @@ fraud-detection/        exploratory ML & feature-engineering notebooks driving t
 ledgertest/             the store-agnostic conformance suite — import it to test your own Store
 postgres/               PostgreSQL Store (pgx, FOR UPDATE) + transactional outbox writes + integration tests
 internal/outbox/        the Kafka relay (FOR UPDATE SKIP LOCKED, at-least-once)
+internal/consumer/      idempotent event processor (processed_events, exponential backoff, DLQ + replay)
 internal/transport/rest/    REST API over the Service
 internal/transport/grpcsvc/ gRPC API (proto-generated) over the Service
 internal/metrics/       Prometheus instrumentation (HTTP middleware + gRPC interceptor)
@@ -390,6 +391,8 @@ can point at your own store) rather than as documentation you have to trust.
   retry contract stated, outbox observability, and the provisioned dashboard.
 - [x] **v0.3.0** — real-time fraud detection layer (`fraud/`) integrated with
   `ledger.Service`, REST (`/v1/fraud/evaluate`, `403 fraud_blocked`), gRPC, and Prometheus.
+- [x] **v0.4.0** — idempotent Kafka consumer (`internal/consumer/`) with durable
+  `processed_events`, exponential-backoff retries, DLQ persistence + `.dlq` topic, and REST replay/discard endpoints.
 
 ## License
 

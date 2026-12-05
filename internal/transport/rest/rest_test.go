@@ -2,6 +2,7 @@ package rest
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/mkmbhs/ledger"
 	"github.com/mkmbhs/ledger/fraud"
+	"github.com/mkmbhs/ledger/internal/consumer"
 )
 
 // newServer returns a live test server wrapping a fresh in-memory ledger.
@@ -334,5 +336,62 @@ func TestFraud_EvaluateAndBlock(t *testing.T) {
 	}, &errResp)
 	if code != http.StatusForbidden || errResp.Code != "fraud_blocked" || errResp.Fraud == nil {
 		t.Fatalf("blocked transfer: status=%d code=%q fraud=%v, want 403 fraud_blocked", code, errResp.Code, errResp.Fraud)
+	}
+}
+
+type testDLQManager struct {
+	proc  *consumer.Processor
+	store *consumer.MemStore
+}
+
+func (m *testDLQManager) ListDLQ(ctx context.Context, status consumer.DLQStatus, limit int) ([]consumer.DLQRecord, error) {
+	return m.store.ListDLQ(ctx, status, limit)
+}
+
+func (m *testDLQManager) ReplayDLQ(ctx context.Context, id string) (consumer.DLQRecord, error) {
+	return m.proc.ReplayDLQ(ctx, id)
+}
+
+func (m *testDLQManager) DiscardDLQ(ctx context.Context, id string) error {
+	return m.store.MarkDLQStatus(ctx, id, consumer.DLQDiscarded)
+}
+
+func TestDLQ_ListReplayDiscard(t *testing.T) {
+	store := consumer.NewMemStore()
+	proc := consumer.NewProcessor(store, func(_ context.Context, _ consumer.Message) error {
+		return nil
+	})
+	rec, err := store.SaveDLQ(context.Background(), consumer.Message{
+		EventID:       "ev-dlq-1",
+		ConsumerGroup: "grp",
+		Topic:         "ledger.transfers",
+		EventType:     "transfer.posted",
+		AggregateID:   "tr-1",
+		Payload:       []byte(`{"ID":"tr-1"}`),
+	}, "boom", 3)
+	if err != nil {
+		t.Fatalf("SaveDLQ: %v", err)
+	}
+
+	mgr := &testDLQManager{proc: proc, store: store}
+	srv := httptest.NewServer(NewHandler(ledger.New(ledger.NewMemStore()), WithDLQManager(mgr)))
+	t.Cleanup(srv.Close)
+
+	var listResp struct {
+		DLQEvents []consumer.DLQRecord `json:"dlq_events"`
+	}
+	if code := do(t, http.MethodGet, srv.URL+"/v1/dlq?status=pending", nil, &listResp); code != http.StatusOK || len(listResp.DLQEvents) != 1 {
+		t.Fatalf("list dlq: status=%d len=%d, want 200/1", code, len(listResp.DLQEvents))
+	}
+
+	var replayResp struct {
+		DLQEvent consumer.DLQRecord `json:"dlq_event"`
+	}
+	if code := do(t, http.MethodPost, srv.URL+"/v1/dlq/"+rec.ID+"/replay", nil, &replayResp); code != http.StatusOK || replayResp.DLQEvent.Status != consumer.DLQReplayed {
+		t.Fatalf("replay dlq: status=%d rec=%+v, want 200/replayed", code, replayResp.DLQEvent)
+	}
+
+	if code := do(t, http.MethodPost, srv.URL+"/v1/dlq/"+rec.ID+"/discard", nil, nil); code != http.StatusOK {
+		t.Fatalf("discard dlq: status=%d, want 200", code)
 	}
 }
