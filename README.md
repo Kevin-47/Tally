@@ -1,11 +1,11 @@
 <!-- Author: kevingeorge -->
-# Tally — Distributed Payments Ledger & Fraud Engine
+# payments-platform-core — Distributed Payments Ledger & Fraud Engine
 
 [![CI](https://github.com/mkmbhs/ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/mkmbhs/ledger/actions/workflows/ci.yml)
 
 **Author:** `kevingeorge`
 
-**Tally** is a production-grade payments platform built around a **transactional double-entry ledger** and a **real-time fraud detection engine** in Go. It solves the hardest parts of moving money — **transactional correctness**, **safe retries**, **authorization holds** (`authorize → capture / void / expire`), **pre-execution fraud scoring**, and **transactional outbox event publishing** — and serves as the payment core for the full **Tally** distributed checkout architecture.
+**payments-platform-core** is a production-grade payments platform built around a **transactional double-entry ledger** and a **real-time fraud detection engine** in Go. It solves the hardest parts of moving money — **transactional correctness**, **safe retries**, **authorization holds** (`authorize → capture / void / expire`), **pre-execution fraud scoring**, and **transactional outbox event publishing** — and serves as the payment core for the full **payments-platform-core** distributed checkout architecture.
 
 It is intentionally not a framework. It is a clear, tested core that shows how to
 move money without ever creating it, destroying it, double-applying a request, or
@@ -182,16 +182,16 @@ Before any `Transfer`, `Post`, or `Authorize` moves money or reserves funds, `le
 - **Explainable Decisions & Safe Rollout**: every blocked transaction returns `ErrFraudBlocked` (`403 fraud_blocked` over REST with full `Assessment` signals; `codes.PermissionDenied` over gRPC) before any DB write occurs. Supports `FRAUD_DRY_RUN=true` for shadow-mode scoring.
 - **Pre-Check API & Metrics**: `POST /v1/fraud/evaluate` runs a dry-run risk assessment without moving funds, and Prometheus exports `ledger_fraud_evaluations_total`, `ledger_fraud_score`, and `ledger_fraud_rule_triggers_total`.
 
-## Target Architecture — Tally Platform
+## Target Architecture — payments-platform-core
 
-Tally extends this payment + fraud core into an event-driven, multi-service checkout platform:
+`payments-platform-core` extends this payment + fraud core into an event-driven, multi-service checkout platform:
 
 ```mermaid
 flowchart TB
     client([Client]) --> gw["API Gateway<br/>Auth · SteadyFlow Rate Limiting · Idempotency-Key Check"]
     gw --> order["Order Service<br/>(Orchestrated Saga)"]
     gw --> inv["Inventory Service<br/>(TTL Reservations)"]
-    gw --> pay["Payment Service — Tally Core<br/>(Fraud Engine + Double-Entry Ledger)"]
+    gw --> pay["Payment Service — Core<br/>(Fraud Engine + Double-Entry Ledger)"]
     gw --> notif["Notification Service<br/>(Email / SMS / Webhook)"]
 
     order <--> kafka[["Kafka Event Backbone<br/>(Avro / JSON Schema Registry + DLQ)"]]
@@ -201,7 +201,7 @@ flowchart TB
 
     order --- pg_o[("Order Postgres<br/>Saga State + Outbox")]
     inv --- pg_i[("Inventory Postgres<br/>Stock + TTL + Outbox")]
-    pay --- pg_p[("Tally Postgres<br/>Accounts · Entries · Holds · Outbox")]
+    pay --- pg_p[("Payments Core Postgres<br/>Accounts · Entries · Holds · Outbox")]
     inv --- redis[("Redis<br/>Distributed Locks & Cache")]
 
     order -.-> obs["OpenTelemetry → Grafana Tempo / Jaeger<br/>ClickHouse + Prometheus + Grafana"]
@@ -233,7 +233,7 @@ An orchestrator in the **Order Service** drives the distributed transaction (eas
 
 ## Execution Plan & Roadmap
 
-- [x] **Phase 1 — Tally Payment Core (`ledger` + `fraud`)**: Double-entry ledger, idempotent transfers & multi-leg postings, authorization holds (`authorize → capture / void / expire`), PostgreSQL `Store` + `ledgertest` conformance suite, transactional outbox + Kafka relay, Prometheus/Grafana, and real-time `fraud/` engine integrated into REST/gRPC.
+- [x] **Phase 1 — Payment Core (`ledger` + `fraud`)**: Double-entry ledger, idempotent transfers & multi-leg postings, authorization holds (`authorize → capture / void / expire`), PostgreSQL `Store` + `ledgertest` conformance suite, transactional outbox + Kafka relay, Prometheus/Grafana, and real-time `fraud/` engine integrated into REST/gRPC.
 - [x] **Phase 2 — Idempotent Consumers & DLQ**: Durable `processed_events` and `dlq_events` tables (`migrations/0006_consumer_dlq.sql`), exponential-backoff retry processor (`internal/consumer/`), Kafka `.dlq` publishing, and REST inspection/replay/discard endpoints (`/v1/dlq`, `/v1/dlq/{id}/replay`, `/v1/dlq/{id}/discard`).
 - [x] **Phase 3 — Inventory Service**: Postgres-backed stock management (`inventory/`, `migrations/0007_inventory.sql`) with TTL reservations, `SELECT ... FOR UPDATE` oversell prevention, `FOR UPDATE SKIP LOCKED` background expiry sweeper, transactional outbox events (`stock.*`), and REST API (`/v1/inventory/...`).
 - [ ] **Phase 4 — Order Service & Saga Orchestrator**: Persisted saga state machine (`PENDING → RESERVED → AUTHORIZED → CONFIRMED / COMPENSATING → CANCELLED`) with crash-recovery and compensation handlers.

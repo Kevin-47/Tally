@@ -1,8 +1,8 @@
 // Author: kevingeorge
 //
 // Package consumer provides idempotent event consumption, exponential-backoff
-// retries, and Dead-Letter Queue (DLQ) persistence + replay for Tally's Kafka
-// event streams.
+// retries, and Dead-Letter Queue (DLQ) persistence + replay for
+// payments-platform-core's Kafka event streams.
 package consumer
 
 import (
