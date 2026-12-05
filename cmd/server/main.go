@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 
@@ -32,10 +33,12 @@ import (
 	"github.com/mkmbhs/ledger/internal/consumer"
 	"github.com/mkmbhs/ledger/internal/metrics"
 	"github.com/mkmbhs/ledger/internal/outbox"
+	"github.com/mkmbhs/ledger/internal/redislock"
 	"github.com/mkmbhs/ledger/internal/transport/grpcsvc"
 	"github.com/mkmbhs/ledger/internal/transport/rest"
 	"github.com/mkmbhs/ledger/inventory"
 	"github.com/mkmbhs/ledger/migrations"
+	"github.com/mkmbhs/ledger/order"
 	"github.com/mkmbhs/ledger/postgres"
 )
 
@@ -43,6 +46,7 @@ type config struct {
 	databaseURL  string
 	kafkaBrokers []string
 	kafkaTopic   string
+	redisAddr    string
 	httpAddr     string
 	grpcAddr     string
 	relayEvery   time.Duration
@@ -77,6 +81,7 @@ func loadConfig() config {
 		databaseURL:  env("DATABASE_URL", "postgres://ledger:ledger@localhost:5432/ledger?sslmode=disable"),
 		kafkaBrokers: strings.Split(env("KAFKA_BROKERS", "localhost:9092"), ","),
 		kafkaTopic:   env("KAFKA_TOPIC", "ledger.transfers"),
+		redisAddr:    os.Getenv("REDIS_ADDR"),
 		httpAddr:     env("HTTP_ADDR", ":8080"),
 		grpcAddr:     env("GRPC_ADDR", ":9090"),
 		relayEvery:   time.Second,
@@ -219,10 +224,37 @@ func run() error {
 	invSvc := inventory.New(inventory.NewPGStore(pool))
 	invDone := startInventoryExpirer(ctx, invSvc, cfg.inventoryExpireEvery)
 
+	// Redis distributed lock (optional: falls back to in-memory lock if REDIS_ADDR is unset).
+	var locker redislock.Locker = redislock.NewMemLocker()
+	if cfg.redisAddr != "" {
+		rdb := redis.NewClient(&redis.Options{Addr: cfg.redisAddr})
+		if err := rdb.Ping(ctx).Err(); err != nil {
+			log.Printf("redis ping (%s) failed, using in-memory lock: %v", cfg.redisAddr, err)
+			_ = rdb.Close()
+		} else {
+			defer func() { _ = rdb.Close() }()
+			locker = redislock.NewRedisLocker(rdb)
+			log.Printf("redis connected on %s (distributed saga locks enabled)", cfg.redisAddr)
+		}
+	}
+
+	// Order Saga Orchestrator + startup crash recovery.
+	ordOrch := order.NewOrchestrator(order.NewPGStore(pool), invSvc, svc, locker)
+	if resumed, err := ordOrch.ResumeInFlight(ctx); err != nil {
+		log.Printf("order recovery: %v", err)
+	} else if resumed > 0 {
+		log.Printf("order recovery: resumed %d in-flight saga(s)", resumed)
+	}
+
 	// HTTP: /metrics plus the REST API wrapped in the metrics middleware.
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", metrics.Handler())
-	mux.Handle("/", metrics.HTTPMiddleware(rest.NewHandler(svc, rest.WithDLQManager(dlqMgr), rest.WithInventoryService(invSvc))))
+	mux.Handle("/", metrics.HTTPMiddleware(rest.NewHandler(
+		svc,
+		rest.WithDLQManager(dlqMgr),
+		rest.WithInventoryService(invSvc),
+		rest.WithOrderOrchestrator(ordOrch),
+	)))
 	httpSrv := &http.Server{Addr: cfg.httpAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
 	// gRPC with the metrics interceptor.

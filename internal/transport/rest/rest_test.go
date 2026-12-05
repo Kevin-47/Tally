@@ -11,7 +11,9 @@ import (
 	"github.com/mkmbhs/ledger"
 	"github.com/mkmbhs/ledger/fraud"
 	"github.com/mkmbhs/ledger/internal/consumer"
+	"github.com/mkmbhs/ledger/internal/redislock"
 	"github.com/mkmbhs/ledger/inventory"
+	"github.com/mkmbhs/ledger/order"
 )
 
 // newServer returns a live test server wrapping a fresh in-memory ledger.
@@ -428,5 +430,37 @@ func TestInventory_RESTLifecycle(t *testing.T) {
 	}
 	if code := do(t, http.MethodGet, srv.URL+"/v1/inventory/items/TALLY-1", nil, &itemResp); code != http.StatusOK || itemResp.Total != 6 || itemResp.Available != 6 {
 		t.Fatalf("get item: status=%d item=%+v", code, itemResp)
+	}
+}
+
+func TestOrder_RESTSaga(t *testing.T) {
+	ledSvc := ledger.New(ledger.NewMemStore())
+	invSvc := inventory.New(inventory.NewMemStore())
+	ordOrch := order.NewOrchestrator(order.NewMemStore(), invSvc, ledSvc, redislock.NewMemLocker())
+	srv := httptest.NewServer(NewHandler(ledSvc, WithInventoryService(invSvc), WithOrderOrchestrator(ordOrch)))
+	t.Cleanup(srv.Close)
+
+	createAccount(t, srv.URL, "alice", "USD", 20_000)
+	createAccount(t, srv.URL, "merchant", "USD", 0)
+	do(t, http.MethodPost, srv.URL+"/v1/inventory/items", map[string]any{"sku": "BOOK-1", "name": "Go Book", "total": 5}, nil)
+
+	var ordResp struct {
+		Order order.Order      `json:"order"`
+		Steps []order.SagaStep `json:"steps"`
+	}
+	code := do(t, http.MethodPost, srv.URL+"/v1/orders", map[string]any{
+		"idempotency_key":     "rest-ord-1",
+		"customer_account_id": "alice",
+		"merchant_account_id": "merchant",
+		"sku":                 "BOOK-1",
+		"quantity":            2,
+		"amount":              5_000,
+	}, &ordResp)
+	if code != http.StatusCreated || ordResp.Order.Status != order.StatusConfirmed || len(ordResp.Steps) < 4 {
+		t.Fatalf("place order: status=%d ord=%+v steps=%d", code, ordResp.Order, len(ordResp.Steps))
+	}
+
+	if code := do(t, http.MethodGet, srv.URL+"/v1/orders/"+ordResp.Order.ID, nil, &ordResp); code != http.StatusOK || ordResp.Order.Status != order.StatusConfirmed {
+		t.Fatalf("get order: status=%d ord=%+v", code, ordResp.Order)
 	}
 }
