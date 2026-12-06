@@ -223,6 +223,15 @@ cmd/ledger/                 in-memory library demo
   - **ClickHouse Analytics Sink** (`internal/analytics/`, `deploy/clickhouse/init.sql`): Best-effort scored-transaction sink guarded by a circuit breaker.
   - **Scheduled Ledger Reconciliation** (`reconcile/`, `migrations/0010_reconcile.sql`): Verifies zero-sum transfer entries, account invariants, and order-to-payment consistency (`POST /v1/reconcile/run`, `GET /v1/reconcile/runs`).
   - **Circuit Breakers & Schema Registry** (`internal/resilience/`, `internal/schema/`): `CLOSED → OPEN → HALF_OPEN` breaker with fallback + versioned `v1` event contracts (`GET /v1/schemas`).
+- [x] **Phase 7 — Stripe Adapter, Jaeger Tracing, Grafana Ops & ML Sidecar** (`v0.9.0`):
+  - **Stripe PaymentIntents Adapter** (`internal/payment/`): Real Stripe test-mode authorize/capture/void guarded by `resilience.CircuitBreaker` with sandbox fallback.
+  - **Jaeger OTLP Tracing** (`docker-compose.yml`, `internal/tracing/`): OTLP HTTP exporter (`OTEL_EXPORTER_OTLP_ENDPOINT`) + Jaeger UI (`:16686`).
+  - **Expanded Grafana Dashboard** (`deploy/grafana/provisioning/dashboards/platform_ops.json`): Panels for Fraud Block Rate, SteadyFlow 429 throttles, Order Saga outcomes, and Reconciliation mismatches.
+  - **Python ML Fraud Sidecar** (`fraud-sidecar/`, `fraud/ml_client.go`): FastAPI scoring sidecar behind `resilience.CircuitBreaker` with automatic fallback to the 12 Go rules.
+- [x] **Phase 8 — Ops Console, Kubernetes Helm & Chaos Testing** (`v1.0.0`):
+  - **Ops Web Console** (`GET /console`): Live dark-mode UI for Order Saga checkout, Fraud pre-checks, DLQ replay, Reconciliation, Notifications, and Schema Registry.
+  - **Kubernetes Helm Chart** (`deploy/helm/payments-platform-core/`): Production Deployment + Service manifests with liveness/readiness probes.
+  - **Chaos Test Suite** (`scripts/chaos-test.ps1`): Proves SteadyFlow Redis→Memory failover and post-crash Order Saga recovery + Ledger Reconciliation.
 
 ---
 

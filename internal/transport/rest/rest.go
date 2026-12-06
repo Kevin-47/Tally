@@ -113,6 +113,7 @@ func NewHandler(svc *ledger.Service, opts ...HandlerOption) http.Handler {
 	mux.HandleFunc("POST /v1/reconcile/run", h.runReconcile)
 	mux.HandleFunc("GET /v1/reconcile/runs", h.listReconcileRuns)
 	mux.HandleFunc("GET /v1/schemas", h.listSchemas)
+	mux.HandleFunc("GET /console", h.opsConsole)
 	mux.HandleFunc("GET /healthz", h.healthz)
 	return mux
 }

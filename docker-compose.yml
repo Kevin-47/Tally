@@ -140,3 +140,10 @@ services:
     ports: ["8123:8123", "9000:9000"]
     volumes:
       - ./deploy/clickhouse/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+
+  # Optional Python ML Fraud Sidecar:
+  #   docker compose --profile ml up -d fraud-sidecar
+  fraud-sidecar:
+    build: ./fraud-sidecar
+    profiles: ["ml"]
+    ports: ["8090:8090"]

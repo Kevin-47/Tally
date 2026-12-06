@@ -19,6 +19,7 @@ type Engine struct {
 	blocklist map[string]bool
 	allowlist map[string]bool
 	rules     []Rule
+	mlClient  *MLSidecarClient
 
 	totalEval atomic.Int64
 	allowed   atomic.Int64
@@ -56,6 +57,13 @@ func (e *Engine) SetClock(now func() time.Time) {
 	if now != nil {
 		e.now = now
 	}
+}
+
+// SetMLSidecar attaches an optional ML sidecar client (with circuit-breaker fallback).
+func (e *Engine) SetMLSidecar(ml *MLSidecarClient) {
+	e.mu.Lock()
+	e.mlClient = ml
+	e.mu.Unlock()
 }
 
 // Evaluate scores tx and returns an explainable Assessment. It does not mutate
@@ -101,6 +109,15 @@ func (e *Engine) Evaluate(_ context.Context, tx TransactionContext) (Assessment,
 	var signals []Signal
 	for _, rule := range e.rules {
 		if sig, ok := rule.Evaluate(tx, stats); ok {
+			totalScore += sig.Score
+			signals = append(signals, sig)
+		}
+	}
+	e.mu.RLock()
+	ml := e.mlClient
+	e.mu.RUnlock()
+	if ml != nil {
+		if sig, ok := ml.Score(context.Background(), tx); ok {
 			totalScore += sig.Score
 			signals = append(signals, sig)
 		}

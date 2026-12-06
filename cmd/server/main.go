@@ -191,6 +191,10 @@ func run() error {
 	fraudCfg.BlockThreshold = cfg.fraudBlockThreshold
 	fraudCfg.Blocklist = cfg.fraudBlocklist
 	fraudEngine := fraud.NewEngine(fraudCfg)
+	if mlURL := os.Getenv("FRAUD_ML_URL"); mlURL != "" {
+		fraudEngine.SetMLSidecar(fraud.NewMLSidecarClient(mlURL, nil))
+		log.Printf("fraud ML sidecar enabled (%s)", mlURL)
+	}
 	log.Printf("fraud detection: enabled=%t dry_run=%t review_threshold=%d block_threshold=%d",
 		fraudCfg.Enabled, fraudCfg.DryRun, fraudCfg.ReviewThreshold, fraudCfg.BlockThreshold)
 

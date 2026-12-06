@@ -1,0 +1,6 @@
+apiVersion: v2
+name: payments-platform-core
+description: Distributed Double-Entry Ledger, Fraud Engine, Inventory TTL, and Order Saga Orchestrator
+type: application
+version: 0.9.0
+appVersion: "0.9.0"

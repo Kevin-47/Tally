@@ -1,0 +1,28 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/kevin-47/payments-platform-core
+  tag: latest
+  pullPolicy: IfNotPresent
+
+service:
+  httpPort: 8080
+  gatewayPort: 8081
+  grpcPort: 9090
+
+env:
+  DATABASE_URL: "postgres://ledger:ledger@postgres:5432/ledger?sslmode=disable"
+  KAFKA_BROKERS: "redpanda:9092"
+  KAFKA_TOPIC: "ledger.transfers"
+  REDIS_ADDR: "redis:6379"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://jaeger:4318"
+  FRAUD_ENABLED: "true"
+  RECONCILE_INTERVAL: "1m"
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
