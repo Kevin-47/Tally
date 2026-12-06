@@ -145,6 +145,19 @@ var (
 		},
 		[]string{"channel", "status"},
 	)
+	reconcileRuns = factory.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "ledger_reconcile_runs_total",
+			Help: "Total ledger reconciliation runs by status (clean, mismatch, error).",
+		},
+		[]string{"status"},
+	)
+	reconcileMismatches = factory.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "ledger_reconcile_mismatches",
+			Help: "Number of mismatches detected in the latest ledger reconciliation run.",
+		},
+	)
 )
 
 // Handler returns the /metrics endpoint that exposes the private registry.
@@ -209,6 +222,12 @@ func RecordRateLimit(algorithm, outcome, backend string) {
 // RecordNotification counts a notification dispatch outcome.
 func RecordNotification(channel, status string) {
 	notificationsTotal.WithLabelValues(channel, status).Inc()
+}
+
+// RecordReconcile records the outcome and mismatch count of a reconciliation run.
+func RecordReconcile(status string, mismatches int) {
+	reconcileRuns.WithLabelValues(status).Inc()
+	reconcileMismatches.Set(float64(mismatches))
 }
 
 // HTTPMiddleware wraps next, counting every request and observing its latency,

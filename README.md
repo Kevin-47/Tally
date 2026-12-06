@@ -42,8 +42,8 @@ docker compose up -d --build          # full stack: Postgres, Redpanda, Redis, P
 | **Event Backbone** | Kafka / Redpanda (`kafka-go`) | At-least-once outbox relay (`FOR UPDATE SKIP LOCKED`), idempotent consumer & `.dlq` topic | Implemented |
 | **Observability** | Prometheus + Grafana | HTTP/gRPC latency, outbox lag, fraud scores, inventory expirations, order saga outcomes | Implemented |
 | **Testing** | `testing`, `FuzzTransfers`, Testcontainers | Conformance suite (`ledgertest`), race proofs, real Postgres integration tests | Implemented |
-| **Gateway & Rate Limit** | API Gateway + SteadyFlow (Phase 5) | Auth, distributed rate limiting, gateway idempotency enforcement, notifications | Planned |
-| **Tracing & Analytics** | OpenTelemetry + Tempo/Jaeger + ClickHouse (Phase 6) | End-to-end HTTP/Kafka `trace_id`, scheduled ledger reconciliation, schema registry | Planned |
+| **Gateway & Rate Limit** | API Gateway + SteadyFlow (Phase 5) | Edge auth, Redis+Lua rate limiting, correlation IDs, notifications | Implemented |
+| **Tracing & Analytics** | OpenTelemetry + ClickHouse + Reconcile (Phase 6) | W3C `trace_id` propagation, ClickHouse sink, circuit breakers, scheduled reconciliation, schema registry | Implemented |
 
 ---
 
@@ -218,11 +218,11 @@ cmd/ledger/                 in-memory library demo
   - **SteadyFlow Rate Limiter** (`internal/steadyflow/`, adapted from [`Kevin-47/steady-flow`](https://github.com/Kevin-47/steady-flow)): Redis + Lua atomic **Token Bucket**, **Fixed Window**, and **Sliding Window** with automatic in-memory failover and `X-RateLimit-*` / `429` headers.
   - **API Gateway** (`internal/gateway/`, `cmd/gateway/` on `:8081`): Edge reverse proxy with API-key auth (`X-API-Key` / Bearer), SteadyFlow rate limiting, `X-Correlation-ID` propagation, and gateway-level `Idempotency-Key` enforcement.
   - **Notification Service** (`notification/`, `cmd/notifier/`, `migrations/0009_notifications.sql`): Idempotent Kafka consumer (`processed_events` + `.dlq`) dispatching HMAC-signed webhooks and email/SMS notifications on `order.*` events, exposed via `GET /v1/notifications`.
-- [ ] **Phase 6 — Observability, Reconciliation & Schemas**:
-  - **OpenTelemetry** distributed tracing across HTTP, Redis, Postgres, and Kafka (`trace_id` exported to Grafana Tempo / Jaeger).
-  - **ClickHouse** analytics sink for scored transactions and real-time fraud/checkout dashboards.
-  - **Scheduled Ledger Reconciliation Job** verifying `SUM(entries) == 0` and cross-checking orders vs. captures/holds.
-  - **Circuit Breakers & Schema Registry**: Resilience-style timeouts/circuit breakers around external payment gateways (e.g. Stripe) and versioned Avro/JSON event schemas.
+- [x] **Phase 6 — Observability, Reconciliation, Circuit Breakers & Schemas** (`v0.8.0`):
+  - **OpenTelemetry** (`internal/tracing/`): W3C `TraceContext` propagation (`X-Trace-ID`, `traceparent`) across HTTP and Kafka headers.
+  - **ClickHouse Analytics Sink** (`internal/analytics/`, `deploy/clickhouse/init.sql`): Best-effort scored-transaction sink guarded by a circuit breaker.
+  - **Scheduled Ledger Reconciliation** (`reconcile/`, `migrations/0010_reconcile.sql`): Verifies zero-sum transfer entries, account invariants, and order-to-payment consistency (`POST /v1/reconcile/run`, `GET /v1/reconcile/runs`).
+  - **Circuit Breakers & Schema Registry** (`internal/resilience/`, `internal/schema/`): `CLOSED → OPEN → HALF_OPEN` breaker with fallback + versioned `v1` event contracts (`GET /v1/schemas`).
 
 ---
 

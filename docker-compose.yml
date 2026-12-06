@@ -121,3 +121,12 @@ services:
       - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
     ports: ["3000:3000"]
     depends_on: [prometheus]
+
+  # Optional ClickHouse analytics store:
+  #   docker compose --profile analytics up -d clickhouse
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    profiles: ["analytics"]
+    ports: ["8123:8123", "9000:9000"]
+    volumes:
+      - ./deploy/clickhouse/init.sql:/docker-entrypoint-initdb.d/init.sql:ro

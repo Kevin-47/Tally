@@ -22,6 +22,7 @@ import (
 	"github.com/mkmbhs/ledger/internal/gateway"
 	"github.com/mkmbhs/ledger/internal/metrics"
 	"github.com/mkmbhs/ledger/internal/steadyflow"
+	"github.com/mkmbhs/ledger/internal/tracing"
 )
 
 func main() {
@@ -66,6 +67,9 @@ func run() error {
 		metrics.RecordRateLimit(string(alg), outcome, backend)
 	}))
 
+	tp := tracing.Init("api-gateway")
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+
 	gwHandler := gateway.NewHandler(gateway.Config{
 		Upstream:           upstream,
 		APIKeys:            apiKeys,
@@ -75,7 +79,7 @@ func run() error {
 
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", metrics.Handler())
-	mux.Handle("/", gwHandler)
+	mux.Handle("/", tracing.HTTPMiddleware("api-gateway", gwHandler))
 
 	srv := &http.Server{Addr: listenAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	errc := make(chan error, 1)

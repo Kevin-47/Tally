@@ -19,9 +19,11 @@ import (
 	"github.com/mkmbhs/ledger"
 	"github.com/mkmbhs/ledger/fraud"
 	"github.com/mkmbhs/ledger/internal/consumer"
+	"github.com/mkmbhs/ledger/internal/schema"
 	"github.com/mkmbhs/ledger/inventory"
 	"github.com/mkmbhs/ledger/notification"
 	"github.com/mkmbhs/ledger/order"
+	"github.com/mkmbhs/ledger/reconcile"
 )
 
 // DLQManager exposes Dead-Letter Queue inspection and replay operations to REST.
@@ -62,6 +64,20 @@ func WithNotificationService(notif *notification.Service) HandlerOption {
 	}
 }
 
+// WithReconciler enables /v1/reconcile endpoints.
+func WithReconciler(rec reconcile.Runner) HandlerOption {
+	return func(h *handler) {
+		h.rec = rec
+	}
+}
+
+// WithSchemaRegistry enables GET /v1/schemas.
+func WithSchemaRegistry(reg *schema.Registry) HandlerOption {
+	return func(h *handler) {
+		h.schemas = reg
+	}
+}
+
 // NewHandler returns an http.Handler routing the ledger HTTP API to svc.
 func NewHandler(svc *ledger.Service, opts ...HandlerOption) http.Handler {
 	h := &handler{svc: svc}
@@ -94,17 +110,22 @@ func NewHandler(svc *ledger.Service, opts ...HandlerOption) http.Handler {
 	mux.HandleFunc("GET /v1/orders/{id}", h.getOrder)
 	mux.HandleFunc("POST /v1/orders/recover", h.recoverOrders)
 	mux.HandleFunc("GET /v1/notifications", h.listNotifications)
+	mux.HandleFunc("POST /v1/reconcile/run", h.runReconcile)
+	mux.HandleFunc("GET /v1/reconcile/runs", h.listReconcileRuns)
+	mux.HandleFunc("GET /v1/schemas", h.listSchemas)
 	mux.HandleFunc("GET /healthz", h.healthz)
 	return mux
 }
 
 // handler binds the Service to the HTTP routes. It holds no state of its own.
 type handler struct {
-	svc   *ledger.Service
-	dlq   DLQManager
-	inv   *inventory.Service
-	ord   *order.Orchestrator
-	notif *notification.Service
+	svc     *ledger.Service
+	dlq     DLQManager
+	inv     *inventory.Service
+	ord     *order.Orchestrator
+	notif   *notification.Service
+	rec     reconcile.Runner
+	schemas *schema.Registry
 }
 
 func (h *handler) createTransfer(w http.ResponseWriter, r *http.Request) {
@@ -595,6 +616,43 @@ func (h *handler) listNotifications(w http.ResponseWriter, r *http.Request) {
 		items = []notification.Record{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"notifications": items})
+}
+
+func (h *handler) runReconcile(w http.ResponseWriter, r *http.Request) {
+	if h.rec == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "reconciler not configured", Code: "not_implemented"})
+		return
+	}
+	rep, err := h.rec.Run(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"report": rep})
+}
+
+func (h *handler) listReconcileRuns(w http.ResponseWriter, r *http.Request) {
+	if h.rec == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "reconciler not configured", Code: "not_implemented"})
+		return
+	}
+	runs, err := h.rec.ListRuns(r.Context(), 20)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if runs == nil {
+		runs = []reconcile.Report{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+}
+
+func (h *handler) listSchemas(w http.ResponseWriter, _ *http.Request) {
+	reg := h.schemas
+	if reg == nil {
+		reg = schema.DefaultRegistry()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"schemas": reg.List()})
 }
 
 func (h *handler) healthz(w http.ResponseWriter, _ *http.Request) {

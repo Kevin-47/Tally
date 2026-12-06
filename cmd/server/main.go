@@ -30,10 +30,14 @@ import (
 
 	"github.com/mkmbhs/ledger"
 	"github.com/mkmbhs/ledger/fraud"
+	"github.com/mkmbhs/ledger/internal/analytics"
 	"github.com/mkmbhs/ledger/internal/consumer"
 	"github.com/mkmbhs/ledger/internal/metrics"
 	"github.com/mkmbhs/ledger/internal/outbox"
 	"github.com/mkmbhs/ledger/internal/redislock"
+	"github.com/mkmbhs/ledger/internal/resilience"
+	"github.com/mkmbhs/ledger/internal/schema"
+	"github.com/mkmbhs/ledger/internal/tracing"
 	"github.com/mkmbhs/ledger/internal/transport/grpcsvc"
 	"github.com/mkmbhs/ledger/internal/transport/rest"
 	"github.com/mkmbhs/ledger/inventory"
@@ -41,6 +45,7 @@ import (
 	"github.com/mkmbhs/ledger/notification"
 	"github.com/mkmbhs/ledger/order"
 	"github.com/mkmbhs/ledger/postgres"
+	"github.com/mkmbhs/ledger/reconcile"
 )
 
 type config struct {
@@ -67,6 +72,10 @@ type config struct {
 
 	// Inventory TTL expiry sweeper interval (0 disables).
 	inventoryExpireEvery time.Duration
+
+	// Phase 6: Reconciliation & ClickHouse analytics.
+	reconcileEvery time.Duration
+	clickhouseURL  string
 }
 
 func loadConfig() config {
@@ -98,6 +107,9 @@ func loadConfig() config {
 		fraudBlocklist:       blocklist,
 
 		inventoryExpireEvery: envDuration("INVENTORY_EXPIRE_INTERVAL", 5*time.Second),
+
+		reconcileEvery: envDuration("RECONCILE_INTERVAL", time.Minute),
+		clickhouseURL:  os.Getenv("CLICKHOUSE_URL"),
 	}
 }
 
@@ -159,6 +171,9 @@ func run() error {
 
 	cfg := loadConfig()
 
+	tp := tracing.Init("payments-core")
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+
 	store, pool, err := postgres.Connect(ctx, cfg.databaseURL)
 	if err != nil {
 		return err
@@ -179,7 +194,12 @@ func run() error {
 	log.Printf("fraud detection: enabled=%t dry_run=%t review_threshold=%d block_threshold=%d",
 		fraudCfg.Enabled, fraudCfg.DryRun, fraudCfg.ReviewThreshold, fraudCfg.BlockThreshold)
 
-	svc := ledger.New(store, ledger.WithFraudChecker(&meteredFraudChecker{engine: fraudEngine}))
+	chSink := analytics.NewClickHouseSink(cfg.clickhouseURL, resilience.NewCircuitBreaker(resilience.DefaultConfig("clickhouse")))
+	if chSink.Enabled() {
+		log.Printf("clickhouse analytics sink enabled (%s)", cfg.clickhouseURL)
+	}
+
+	svc := ledger.New(store, ledger.WithFraudChecker(&meteredFraudChecker{engine: fraudEngine, sink: chSink}))
 
 	// Outbox relay as an in-process goroutine. This is the right model for a
 	// single service; FOR UPDATE SKIP LOCKED keeps it safe if it is ever split
@@ -248,17 +268,22 @@ func run() error {
 	}
 
 	notifSvc := notification.New(notification.NewPGStore(pool), nil, notification.ChannelEmail, "")
+	recRunner := reconcile.NewPGRunner(pool)
+	recDone := startReconciler(ctx, recRunner, cfg.reconcileEvery)
+	schemaReg := schema.DefaultRegistry()
 
-	// HTTP: /metrics plus the REST API wrapped in the metrics middleware.
+	// HTTP: /metrics plus the REST API wrapped in tracing + metrics middleware.
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", metrics.Handler())
-	mux.Handle("/", metrics.HTTPMiddleware(rest.NewHandler(
+	mux.Handle("/", tracing.HTTPMiddleware("payments-core", metrics.HTTPMiddleware(rest.NewHandler(
 		svc,
 		rest.WithDLQManager(dlqMgr),
 		rest.WithInventoryService(invSvc),
 		rest.WithOrderOrchestrator(ordOrch),
 		rest.WithNotificationService(notifSvc),
-	)))
+		rest.WithReconciler(recRunner),
+		rest.WithSchemaRegistry(schemaReg),
+	))))
 	httpSrv := &http.Server{Addr: cfg.httpAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
 	// gRPC with the metrics interceptor.
@@ -300,12 +325,14 @@ func run() error {
 	<-relayDone // the relay loop stops when ctx is cancelled
 	<-pruneDone
 	<-invDone
+	<-recDone
 	log.Println("stopped cleanly")
 	return nil
 }
 
 type meteredFraudChecker struct {
 	engine *fraud.Engine
+	sink   *analytics.ClickHouseSink
 }
 
 func (m *meteredFraudChecker) Evaluate(ctx context.Context, tx fraud.TransactionContext) (fraud.Assessment, error) {
@@ -318,6 +345,20 @@ func (m *meteredFraudChecker) Evaluate(ctx context.Context, tx fraud.Transaction
 		ruleIDs[i] = s.RuleID
 	}
 	metrics.RecordFraudEvaluation(string(tx.Operation), string(a.Decision), a.Score, ruleIDs)
+	if m.sink != nil && m.sink.Enabled() {
+		row := analytics.ScoredTransaction{
+			EventTime:     a.EvaluatedAt,
+			TraceID:       tracing.TraceID(ctx),
+			Operation:     string(tx.Operation),
+			FromAccountID: tx.FromAccountID,
+			ToAccountID:   tx.ToAccountID,
+			Amount:        tx.Amount,
+			Currency:      tx.Currency,
+			FraudScore:    a.Score,
+			Decision:      string(a.Decision),
+		}
+		go func() { _ = m.sink.RecordScoredTransaction(context.Background(), row) }()
+	}
 	if a.Decision != fraud.DecisionAllow {
 		log.Printf("fraud: op=%s from=%s to=%s amount=%d decision=%s score=%d dry_run=%t signals=%v",
 			tx.Operation, tx.FromAccountID, tx.ToAccountID, tx.Amount, a.Decision, a.Score, a.DryRun, ruleIDs)
@@ -381,6 +422,37 @@ func startInventoryExpirer(ctx context.Context, svc *inventory.Service, every ti
 				} else if n > 0 {
 					metrics.AddInventoryExpired(n)
 					log.Printf("inventory: expired %d stale reservation(s)", n)
+				}
+			}
+		}
+	}()
+	return done
+}
+
+func startReconciler(ctx context.Context, runner reconcile.Runner, every time.Duration) <-chan struct{} {
+	done := make(chan struct{})
+	if every <= 0 {
+		close(done)
+		return done
+	}
+	go func() {
+		defer close(done)
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				rep, err := runner.Run(context.Background())
+				if err != nil {
+					metrics.RecordReconcile("error", 0)
+					log.Printf("reconcile: %v", err)
+				} else {
+					metrics.RecordReconcile(rep.Status, rep.MismatchesFound)
+					if rep.MismatchesFound > 0 {
+						log.Printf("reconcile ALERT: status=%s mismatches=%d", rep.Status, rep.MismatchesFound)
+					}
 				}
 			}
 		}
