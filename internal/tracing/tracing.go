@@ -6,27 +6,49 @@ package tracing
 
 import (
 	"context"
+	"log"
 	"net/http"
+	"os"
+	"strings"
 
 	"github.com/segmentio/kafka-go"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
 const tracerName = "payments-platform-core"
 
-// Init initializes a global TracerProvider and W3C TraceContext propagator.
+// Init initializes a global TracerProvider (with an OTLP HTTP exporter when
+// OTEL_EXPORTER_OTLP_ENDPOINT is set) and W3C TraceContext propagator.
 func Init(serviceName string) *sdktrace.TracerProvider {
-	tp := sdktrace.NewTracerProvider()
+	opts := []sdktrace.TracerProviderOption{
+		sdktrace.WithResource(resource.NewWithAttributes(
+			semconv.SchemaURL,
+			semconv.ServiceName(serviceName),
+		)),
+	}
+	if ep := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")); ep != "" {
+		exp, err := otlptracehttp.New(context.Background(), otlptracehttp.WithEndpointURL(ep))
+		if err != nil {
+			log.Printf("tracing: OTLP exporter init (%s): %v", ep, err)
+		} else {
+			opts = append(opts, sdktrace.WithBatcher(exp))
+			log.Printf("tracing: OTLP exporter enabled (%s)", ep)
+		}
+	}
+
+	tp := sdktrace.NewTracerProvider(opts...)
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
 		propagation.Baggage{},
 	))
-	_ = serviceName
 	return tp
 }
 
