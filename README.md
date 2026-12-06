@@ -1,7 +1,7 @@
 <!-- Author: kevingeorge -->
 <div align="center">
 
-# `payments-platform-core`
+# `Tally - payments-platform-core`
 
 **Distributed Double-Entry Ledger · Real-Time Fraud Engine · Inventory TTL Reservations · Orchestrated Checkout Saga**
 
