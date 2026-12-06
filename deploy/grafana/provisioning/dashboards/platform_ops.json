@@ -1,0 +1,52 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "id": null,
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "id": 1,
+      "targets": [
+        { "expr": "sum by (decision) (rate(ledger_fraud_evaluations_total[1m]))", "legendFormat": "{{decision}}" }
+      ],
+      "title": "Fraud Evaluations & Block Rate (req/s)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "id": 2,
+      "targets": [
+        { "expr": "sum by (outcome, backend) (rate(ledger_ratelimit_requests_total[1m]))", "legendFormat": "{{outcome}} ({{backend}})" }
+      ],
+      "title": "SteadyFlow Rate Limiter (Allowed vs 429 Throttles)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "id": 3,
+      "targets": [
+        { "expr": "sum by (status) (ledger_orders_total)", "legendFormat": "{{status}}" }
+      ],
+      "title": "Order Saga Outcomes (CONFIRMED vs Compensated)",
+      "type": "barchart"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "id": 4,
+      "targets": [
+        { "expr": "ledger_reconcile_mismatches", "legendFormat": "Mismatches" }
+      ],
+      "title": "Ledger Reconciliation Mismatches",
+      "type": "stat"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "title": "payments-platform-core — Fraud, SteadyFlow, Saga & Reconcile",
+  "uid": "payments-platform-ops",
+  "version": 1
+}
