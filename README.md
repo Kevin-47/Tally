@@ -14,13 +14,13 @@
 ![Grafana](https://img.shields.io/badge/Grafana-Dashboards-F46800?style=flat-square&logo=grafana&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-007EC6?style=flat-square)
 
-**Author:** `kevingeorge`
+**Made by:** `kevingeorge`
 
 </div>
 
 ---
 
-**`payments-platform-core`** is a production-grade payments and checkout core written in Go. It solves the hardest distributed systems problems in moving money — **double-entry correctness**, **idempotent retries**, **two-phase authorization holds**, **pre-execution fraud scoring**, **oversell-proof inventory reservations with TTL**, **Redis-locked orchestrated sagas with crash recovery**, and **transactional outbox + DLQ event pipelines**.
+**`Tally - payments-platform-core`** is a production-grade payments and checkout core written in Go. It solves the hardest distributed systems problems in moving money — **double-entry correctness**, **idempotent retries**, **two-phase authorization holds**, **pre-execution fraud scoring**, **oversell-proof inventory reservations with TTL**, **Redis-locked orchestrated sagas with crash recovery**, and **transactional outbox + DLQ event pipelines**.
 
 ```bash
 make race     # go test -race ./...   concurrency, idempotency, fraud, inventory & saga proofs
