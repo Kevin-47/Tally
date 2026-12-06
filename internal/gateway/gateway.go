@@ -19,13 +19,15 @@ import (
 	"time"
 
 	"github.com/mkmbhs/ledger/internal/steadyflow"
+	"github.com/mkmbhs/ledger/internal/tenant"
 )
 
 // Config configures the API Gateway handler.
 type Config struct {
 	Upstream           *url.URL
-	APIKeys            []string
+	APIKeys            []string // supports "key" or "key:tenant_id"
 	Limiter            steadyflow.Limiter
+	Adaptive           *steadyflow.AdaptiveController
 	RequireIdempotency bool
 	WriteRule          steadyflow.Rule
 	ReadRule           steadyflow.Rule
@@ -53,12 +55,7 @@ func NewHandler(cfg Config) http.Handler {
 		}
 	}
 
-	keys := make(map[string]bool, len(cfg.APIKeys))
-	for _, k := range cfg.APIKeys {
-		if s := strings.TrimSpace(k); s != "" {
-			keys[s] = true
-		}
-	}
+	keyTenants := tenant.ParseKeyMap(cfg.APIKeys)
 
 	var h http.Handler = proxy
 	if cfg.RequireIdempotency {
@@ -69,13 +66,19 @@ func NewHandler(cfg Config) http.Handler {
 		if k := extractAPIKey(r); k != "" {
 			client = "key:" + k
 		}
+		rule := cfg.ReadRule
+		key := client + ":read"
 		if isMutatingPaymentRoute(r) {
-			return client + ":write", cfg.WriteRule
+			rule = cfg.WriteRule
+			key = client + ":write"
 		}
-		return client + ":read", cfg.ReadRule
+		if cfg.Adaptive != nil {
+			rule = cfg.Adaptive.AdjustRule(client, rule)
+		}
+		return key, rule
 	}, h)
-	if len(keys) > 0 {
-		h = authMiddleware(keys, h)
+	if len(keyTenants) > 0 {
+		h = authMiddleware(keyTenants, h)
 	}
 	h = correlationMiddleware(h)
 	return h
@@ -93,17 +96,20 @@ func correlationMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func authMiddleware(validKeys map[string]bool, next http.Handler) http.Handler {
+func authMiddleware(keyTenants map[string]string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
 			next.ServeHTTP(w, r)
 			return
 		}
 		key := extractAPIKey(r)
-		if !validKeys[key] {
+		tid, ok := keyTenants[key]
+		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid API key")
 			return
 		}
+		r.Header.Set("X-Tenant-ID", tid)
+		w.Header().Set("X-Tenant-ID", tid)
 		next.ServeHTTP(w, r)
 	})
 }

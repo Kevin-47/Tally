@@ -86,6 +86,17 @@ const consoleHTML = `<!doctype html>
     <h2>Event Schema Registry (v1) <button class="secondary" onclick="loadSchemas()">Refresh</button></h2>
     <pre id="schema-out">Loading...</pre>
   </section>
+
+  <section class="card">
+    <h2>Fraud Review Queue <button class="secondary" onclick="loadReviews()">Refresh</button></h2>
+    <div id="rev-list"></div>
+    <pre id="rev-out">Loading...</pre>
+  </section>
+
+  <section class="card">
+    <h2>FX Rates &amp; Disputes <button class="secondary" onclick="loadFXDisputes()">Refresh</button></h2>
+    <pre id="fx-out">Loading...</pre>
+  </section>
 </main>
 <script>
 async function j(url, opts){ const r = await fetch(url, opts); return r.json(); }
@@ -124,7 +135,19 @@ async function placeOrder(){
 }
 async function loadNotifications(){ document.getElementById('notif-out').textContent = JSON.stringify(await j('/v1/notifications'), null, 2); }
 async function loadSchemas(){ document.getElementById('schema-out').textContent = JSON.stringify(await j('/v1/schemas'), null, 2); }
-loadReconcile(); loadDLQ(); loadNotifications(); loadSchemas();
+async function loadReviews(){
+  const d = await j('/v1/fraud/reviews');
+  document.getElementById('rev-out').textContent = JSON.stringify(d, null, 2);
+  document.getElementById('rev-list').innerHTML = (d.reviews||[]).filter(x=>x.review_status==='pending').map(x=>
+    '<div style="margin:6px 0">'+x.from_account_id+' ('+x.score+') <button onclick="rev(\''+x.id+'\',\'approve\')">Approve</button> <button class="secondary" onclick="rev(\''+x.id+'\',\'reject\')">Reject</button></div>'
+  ).join('');
+}
+async function rev(id, action){ await j('/v1/fraud/reviews/'+id+'/'+action, {method:'POST', body:'{}'}); loadReviews(); }
+async function loadFXDisputes(){
+  const [fx, disp] = await Promise.all([j('/v1/fx/rates'), j('/v1/disputes')]);
+  document.getElementById('fx-out').textContent = JSON.stringify({rates:fx.rates, disputes:disp.disputes}, null, 2);
+}
+loadReconcile(); loadDLQ(); loadNotifications(); loadSchemas(); loadReviews(); loadFXDisputes();
 </script>
 </body>
 </html>`

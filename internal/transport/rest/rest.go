@@ -12,13 +12,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/mkmbhs/ledger"
+	"github.com/mkmbhs/ledger/disputes"
 	"github.com/mkmbhs/ledger/fraud"
+	"github.com/mkmbhs/ledger/fx"
 	"github.com/mkmbhs/ledger/internal/consumer"
+	"github.com/mkmbhs/ledger/internal/payment"
 	"github.com/mkmbhs/ledger/internal/schema"
 	"github.com/mkmbhs/ledger/inventory"
 	"github.com/mkmbhs/ledger/notification"
@@ -78,6 +82,34 @@ func WithSchemaRegistry(reg *schema.Registry) HandlerOption {
 	}
 }
 
+// WithFraudReviewStore enables /v1/fraud/reviews and /v1/fraud/dataset.
+func WithFraudReviewStore(rs fraud.ReviewStore) HandlerOption {
+	return func(h *handler) {
+		h.reviews = rs
+	}
+}
+
+// WithWebhookProcessor enables POST /v1/webhooks/stripe.
+func WithWebhookProcessor(wp *payment.WebhookProcessor) HandlerOption {
+	return func(h *handler) {
+		h.webhooks = wp
+	}
+}
+
+// WithFXService enables /v1/fx/rates and /v1/fx/convert.
+func WithFXService(fxs *fx.Service) HandlerOption {
+	return func(h *handler) {
+		h.fxSvc = fxs
+	}
+}
+
+// WithDisputeService enables /v1/refunds and /v1/disputes.
+func WithDisputeService(ds *disputes.Service) HandlerOption {
+	return func(h *handler) {
+		h.disp = ds
+	}
+}
+
 // NewHandler returns an http.Handler routing the ledger HTTP API to svc.
 func NewHandler(svc *ledger.Service, opts ...HandlerOption) http.Handler {
 	h := &handler{svc: svc}
@@ -113,6 +145,17 @@ func NewHandler(svc *ledger.Service, opts ...HandlerOption) http.Handler {
 	mux.HandleFunc("POST /v1/reconcile/run", h.runReconcile)
 	mux.HandleFunc("GET /v1/reconcile/runs", h.listReconcileRuns)
 	mux.HandleFunc("GET /v1/schemas", h.listSchemas)
+	mux.HandleFunc("GET /v1/fraud/reviews", h.listFraudReviews)
+	mux.HandleFunc("POST /v1/fraud/reviews/{id}/approve", h.approveFraudReview)
+	mux.HandleFunc("POST /v1/fraud/reviews/{id}/reject", h.rejectFraudReview)
+	mux.HandleFunc("GET /v1/fraud/dataset", h.exportFraudDataset)
+	mux.HandleFunc("POST /v1/webhooks/stripe", h.stripeWebhook)
+	mux.HandleFunc("GET /v1/fx/rates", h.listFXRates)
+	mux.HandleFunc("POST /v1/fx/convert", h.convertFX)
+	mux.HandleFunc("POST /v1/refunds", h.createRefund)
+	mux.HandleFunc("POST /v1/disputes", h.openDispute)
+	mux.HandleFunc("GET /v1/disputes", h.listDisputes)
+	mux.HandleFunc("POST /v1/disputes/{id}/resolve", h.resolveDispute)
 	mux.HandleFunc("GET /console", h.opsConsole)
 	mux.HandleFunc("GET /healthz", h.healthz)
 	return mux
@@ -120,13 +163,17 @@ func NewHandler(svc *ledger.Service, opts ...HandlerOption) http.Handler {
 
 // handler binds the Service to the HTTP routes. It holds no state of its own.
 type handler struct {
-	svc     *ledger.Service
-	dlq     DLQManager
-	inv     *inventory.Service
-	ord     *order.Orchestrator
-	notif   *notification.Service
-	rec     reconcile.Runner
-	schemas *schema.Registry
+	svc      *ledger.Service
+	dlq      DLQManager
+	inv      *inventory.Service
+	ord      *order.Orchestrator
+	notif    *notification.Service
+	rec      reconcile.Runner
+	schemas  *schema.Registry
+	reviews  fraud.ReviewStore
+	webhooks *payment.WebhookProcessor
+	fxSvc    *fx.Service
+	disp     *disputes.Service
 }
 
 func (h *handler) createTransfer(w http.ResponseWriter, r *http.Request) {
@@ -656,6 +703,222 @@ func (h *handler) listSchemas(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"schemas": reg.List()})
 }
 
+func (h *handler) listFraudReviews(w http.ResponseWriter, r *http.Request) {
+	if h.reviews == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "fraud review store not configured", Code: "not_implemented"})
+		return
+	}
+	status := fraud.ReviewStatus(r.URL.Query().Get("status"))
+	items, err := h.reviews.ListReviews(r.Context(), status, 100)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if items == nil {
+		items = []fraud.ReviewRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reviews": items})
+}
+
+func (h *handler) approveFraudReview(w http.ResponseWriter, r *http.Request) {
+	h.resolveFraudReview(w, r, fraud.ReviewApproved)
+}
+
+func (h *handler) rejectFraudReview(w http.ResponseWriter, r *http.Request) {
+	h.resolveFraudReview(w, r, fraud.ReviewRejected)
+}
+
+func (h *handler) resolveFraudReview(w http.ResponseWriter, r *http.Request, st fraud.ReviewStatus) {
+	if h.reviews == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "fraud review store not configured", Code: "not_implemented"})
+		return
+	}
+	var body struct {
+		Note string `json:"note"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	rec, err := h.reviews.ResolveReview(r.Context(), r.PathValue("id"), st, body.Note)
+	if err != nil {
+		if errors.Is(err, fraud.ErrReviewNotFound) {
+			writeJSON(w, http.StatusNotFound, errorBody{Error: err.Error(), Code: "review_not_found"})
+			return
+		}
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"review": rec})
+}
+
+func (h *handler) exportFraudDataset(w http.ResponseWriter, r *http.Request) {
+	if h.reviews == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "fraud review store not configured", Code: "not_implemented"})
+		return
+	}
+	ds, err := h.reviews.ExportDataset(r.Context(), 500)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if ds == nil {
+		ds = []fraud.TrainingExample{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"examples": ds})
+}
+
+func (h *handler) stripeWebhook(w http.ResponseWriter, r *http.Request) {
+	if h.webhooks == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "webhook processor not configured", Code: "not_implemented"})
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: err.Error(), Code: "invalid_request"})
+		return
+	}
+	res, err := h.webhooks.Process(r.Context(), raw, r.Header.Get("Stripe-Signature"))
+	if err != nil {
+		if errors.Is(err, payment.ErrInvalidWebhookSignature) || errors.Is(err, payment.ErrWebhookExpired) {
+			writeJSON(w, http.StatusUnauthorized, errorBody{Error: err.Error(), Code: "invalid_signature"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: err.Error(), Code: "invalid_webhook"})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *handler) listFXRates(w http.ResponseWriter, _ *http.Request) {
+	if h.fxSvc == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "fx service not configured", Code: "not_implemented"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rates": h.fxSvc.Rates()})
+}
+
+func (h *handler) convertFX(w http.ResponseWriter, r *http.Request) {
+	if h.fxSvc == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "fx service not configured", Code: "not_implemented"})
+		return
+	}
+	var body struct {
+		IdempotencyKey string `json:"idempotency_key"`
+		FromAccountID  string `json:"from_account_id"`
+		ToAccountID    string `json:"to_account_id"`
+		Amount         int64  `json:"amount"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	res, err := h.fxSvc.Convert(r.Context(), fx.ConvertRequest{
+		IdempotencyKey: body.IdempotencyKey,
+		FromAccountID:  body.FromAccountID,
+		ToAccountID:    body.ToAccountID,
+		Amount:         body.Amount,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"conversion": res})
+}
+
+func (h *handler) createRefund(w http.ResponseWriter, r *http.Request) {
+	if h.disp == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "dispute service not configured", Code: "not_implemented"})
+		return
+	}
+	var body struct {
+		IdempotencyKey string `json:"idempotency_key"`
+		OrderID        string `json:"order_id"`
+		MerchantID     string `json:"merchant_id"`
+		CustomerID     string `json:"customer_id"`
+		Amount         int64  `json:"amount"`
+		Reason         string `json:"reason"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	ref, err := h.disp.Refund(r.Context(), disputes.RefundRequest{
+		IdempotencyKey: body.IdempotencyKey,
+		OrderID:        body.OrderID,
+		MerchantID:     body.MerchantID,
+		CustomerID:     body.CustomerID,
+		Amount:         body.Amount,
+		Reason:         body.Reason,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"refund": ref})
+}
+
+func (h *handler) openDispute(w http.ResponseWriter, r *http.Request) {
+	if h.disp == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "dispute service not configured", Code: "not_implemented"})
+		return
+	}
+	var body struct {
+		IdempotencyKey string `json:"idempotency_key"`
+		OrderID        string `json:"order_id"`
+		MerchantID     string `json:"merchant_id"`
+		CustomerID     string `json:"customer_id"`
+		Amount         int64  `json:"amount"`
+		Reason         string `json:"reason"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	d, err := h.disp.OpenDispute(r.Context(), disputes.OpenDisputeRequest{
+		IdempotencyKey: body.IdempotencyKey,
+		OrderID:        body.OrderID,
+		MerchantID:     body.MerchantID,
+		CustomerID:     body.CustomerID,
+		Amount:         body.Amount,
+		Reason:         body.Reason,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"dispute": d})
+}
+
+func (h *handler) listDisputes(w http.ResponseWriter, r *http.Request) {
+	if h.disp == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "dispute service not configured", Code: "not_implemented"})
+		return
+	}
+	items, err := h.disp.ListDisputes(r.Context(), 100)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if items == nil {
+		items = []disputes.Dispute{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"disputes": items})
+}
+
+func (h *handler) resolveDispute(w http.ResponseWriter, r *http.Request) {
+	if h.disp == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "dispute service not configured", Code: "not_implemented"})
+		return
+	}
+	var body struct {
+		Outcome string `json:"outcome"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	d, err := h.disp.ResolveDispute(r.Context(), r.PathValue("id"), body.Outcome)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"dispute": d})
+}
+
 func (h *handler) healthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -762,6 +1025,17 @@ func statusForError(err error) (int, string) {
 	case errors.Is(err, order.ErrMissingIdempotencyKey),
 		errors.Is(err, order.ErrInvalidOrder):
 		return http.StatusBadRequest, "invalid_order"
+	case errors.Is(err, fx.ErrUnsupportedPair),
+		errors.Is(err, fx.ErrSameCurrency),
+		errors.Is(err, fx.ErrInvalidAmount),
+		errors.Is(err, fx.ErrMissingIdempotency):
+		return http.StatusBadRequest, "invalid_fx"
+	case errors.Is(err, disputes.ErrDisputeNotFound):
+		return http.StatusNotFound, "dispute_not_found"
+	case errors.Is(err, disputes.ErrDisputeResolved),
+		errors.Is(err, disputes.ErrInvalidOutcome),
+		errors.Is(err, disputes.ErrInvalidRequest):
+		return http.StatusBadRequest, "invalid_dispute"
 	default:
 		return http.StatusInternalServerError, "internal"
 	}

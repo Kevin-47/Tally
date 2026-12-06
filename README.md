@@ -232,7 +232,7 @@ cmd/ledger/                 in-memory library demo
 - [x] **Phase 3 — Inventory Service** (`v0.5.0`): Stock management (`inventory/`, `migrations/0007_inventory.sql`) with TTL reservations, `FOR UPDATE` oversell prevention, `FOR UPDATE SKIP LOCKED` background expiry sweeper, `stock.*` outbox events, and `/v1/inventory/...` REST API.
 - [x] **Phase 4 — Order Service, Saga Orchestrator & Redis** (`v0.6.0`): Persisted saga state machine (`order/`, `migrations/0008_orders_saga.sql`) with Redis distributed locks (`internal/redislock/` + Compose `redis:7-alpine`), startup crash recovery (`ResumeInFlight`), full compensations, and `/v1/orders` REST API.
 
-### Completed (Phases 5–8)
+### Completed (Phases 5–10)
 - [x] **Phase 5 — API Gateway, SteadyFlow Rate Limiting & Notification Service** (`v0.7.0`):
   - **SteadyFlow Rate Limiter** (`internal/steadyflow/`, adapted from [`Kevin-47/steady-flow`](https://github.com/Kevin-47/steady-flow)): Redis + Lua atomic **Token Bucket**, **Fixed Window**, and **Sliding Window** with automatic in-memory failover and `X-RateLimit-*` / `429` headers.
   - **API Gateway** (`internal/gateway/`, `cmd/gateway/` on `:8081`): Edge reverse proxy with API-key auth (`X-API-Key` / Bearer), SteadyFlow rate limiting, `X-Correlation-ID` propagation, and gateway-level `Idempotency-Key` enforcement.
@@ -252,15 +252,14 @@ cmd/ledger/                 in-memory library demo
   - **Kubernetes Helm Chart** (`deploy/helm/payments-platform-core/`): Production Deployment + Service manifests with liveness/readiness probes.
   - **Chaos Test Suite** (`scripts/chaos-test.ps1`): Proves SteadyFlow Redis→Memory failover and post-crash Order Saga recovery + Ledger Reconciliation.
 
-### Upcoming Phases
-- [ ] **Phase 9 — Adaptive Rate Limiting, Fraud Review Queue & Stripe Webhooks**:
-  - **Adaptive SteadyFlow Feedback**: Dynamically tighten per-IP / per-account SteadyFlow limits when `fraud.Engine` detects `REVIEW` or `BLOCK` spikes.
-  - **Fraud Review Queue & Retraining Loop**: Persist `fraud_assessments` in PostgreSQL, add `Approve` / `Reject` actions in `/console`, and feed analyst labels back into `fraud-sidecar/` for model retraining.
-  - **Stripe Webhook Receiver** (`POST /v1/webhooks/stripe`): Verify `Stripe-Signature` HMAC headers, deduplicate on `event_id`, and settle async `payment_intent.succeeded` / `charge.dispute.created` events.
-- [ ] **Phase 10 — Multi-Currency FX, Multi-Tenancy & Refunds/Disputes**:
-  - **Multi-Currency FX Settlement**: Atomic quoted FX conversion across two currency ledgers via an FX clearing account.
-  - **Multi-Tenant Isolation & RBAC**: `tenant_id` scoping across ledger, inventory, orders, and API Gateway JWT/scoped keys.
-  - **Refunds & Chargeback Disputes**: Partial/full post-capture reversal postings (`refund.posted`) and dispute reserve holds (`dispute.opened → won / lost`).
+- [x] **Phase 9 — Adaptive Rate Limiting, Fraud Review Queue & Stripe Webhooks** (`v1.1.0`):
+  - **Adaptive SteadyFlow Feedback** (`internal/steadyflow/adaptive.go`): Dynamically tightens per-IP / per-key SteadyFlow limits when `fraud.Engine` detects `REVIEW` or `BLOCK` spikes.
+  - **Fraud Review Queue & Retraining Loop** (`fraud/review.go`, `migrations/0011_phase9_10.sql`): Persists `fraud_assessments` in PostgreSQL, adds **Approve / Reject** buttons in `/console`, and exports labeled datasets via `GET /v1/fraud/dataset`.
+  - **Stripe Webhook Receiver** (`internal/payment/webhook.go`, `POST /v1/webhooks/stripe`): Verifies `Stripe-Signature` HMAC headers, deduplicates on `event.id`, and processes async `payment_intent.*` / `charge.*` events.
+- [x] **Phase 10 — Multi-Currency FX, Multi-Tenancy & Refunds/Disputes** (`v1.2.0`):
+  - **Multi-Currency FX Settlement** (`fx/`): Atomic quoted FX conversion across two single-currency ledgers via FX clearing accounts (`GET /v1/fx/rates`, `POST /v1/fx/convert`).
+  - **Multi-Tenant Isolation & RBAC** (`internal/tenant/`, `internal/gateway/`): `key:tenant_id` API-key RBAC mapping, `X-Tenant-ID` propagation, and `tenant_id` schema columns.
+  - **Refunds & Chargeback Disputes** (`disputes/`): Post-capture reversals (`POST /v1/refunds`) and escrow-held disputes resolved as `won` (void) or `lost` (capture + payout) via `POST /v1/disputes` & `POST /v1/disputes/{id}/resolve`.
 
 ---
 

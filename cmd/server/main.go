@@ -29,11 +29,14 @@ import (
 	"google.golang.org/grpc/reflection"
 
 	"github.com/mkmbhs/ledger"
+	"github.com/mkmbhs/ledger/disputes"
 	"github.com/mkmbhs/ledger/fraud"
+	"github.com/mkmbhs/ledger/fx"
 	"github.com/mkmbhs/ledger/internal/analytics"
 	"github.com/mkmbhs/ledger/internal/consumer"
 	"github.com/mkmbhs/ledger/internal/metrics"
 	"github.com/mkmbhs/ledger/internal/outbox"
+	"github.com/mkmbhs/ledger/internal/payment"
 	"github.com/mkmbhs/ledger/internal/redislock"
 	"github.com/mkmbhs/ledger/internal/resilience"
 	"github.com/mkmbhs/ledger/internal/schema"
@@ -203,7 +206,8 @@ func run() error {
 		log.Printf("clickhouse analytics sink enabled (%s)", cfg.clickhouseURL)
 	}
 
-	svc := ledger.New(store, ledger.WithFraudChecker(&meteredFraudChecker{engine: fraudEngine, sink: chSink}))
+	reviewStore := fraud.NewPGReviewStore(pool)
+	svc := ledger.New(store, ledger.WithFraudChecker(&meteredFraudChecker{engine: fraudEngine, sink: chSink, reviews: reviewStore}))
 
 	// Outbox relay as an in-process goroutine. This is the right model for a
 	// single service; FOR UPDATE SKIP LOCKED keeps it safe if it is ever split
@@ -275,6 +279,9 @@ func run() error {
 	recRunner := reconcile.NewPGRunner(pool)
 	recDone := startReconciler(ctx, recRunner, cfg.reconcileEvery)
 	schemaReg := schema.DefaultRegistry()
+	webhookProc := payment.NewWebhookProcessor(os.Getenv("STRIPE_WEBHOOK_SECRET"))
+	fxSvc := fx.New(svc)
+	disputeSvc := disputes.New(disputes.NewPGStore(pool), svc)
 
 	// HTTP: /metrics plus the REST API wrapped in tracing + metrics middleware.
 	mux := http.NewServeMux()
@@ -287,6 +294,10 @@ func run() error {
 		rest.WithNotificationService(notifSvc),
 		rest.WithReconciler(recRunner),
 		rest.WithSchemaRegistry(schemaReg),
+		rest.WithFraudReviewStore(reviewStore),
+		rest.WithWebhookProcessor(webhookProc),
+		rest.WithFXService(fxSvc),
+		rest.WithDisputeService(disputeSvc),
 	))))
 	httpSrv := &http.Server{Addr: cfg.httpAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
@@ -335,8 +346,9 @@ func run() error {
 }
 
 type meteredFraudChecker struct {
-	engine *fraud.Engine
-	sink   *analytics.ClickHouseSink
+	engine  *fraud.Engine
+	sink    *analytics.ClickHouseSink
+	reviews fraud.ReviewStore
 }
 
 func (m *meteredFraudChecker) Evaluate(ctx context.Context, tx fraud.TransactionContext) (fraud.Assessment, error) {
@@ -364,6 +376,9 @@ func (m *meteredFraudChecker) Evaluate(ctx context.Context, tx fraud.Transaction
 		go func() { _ = m.sink.RecordScoredTransaction(context.Background(), row) }()
 	}
 	if a.Decision != fraud.DecisionAllow {
+		if m.reviews != nil {
+			go func() { _, _ = m.reviews.SaveAssessment(context.Background(), tx, a) }()
+		}
 		log.Printf("fraud: op=%s from=%s to=%s amount=%d decision=%s score=%d dry_run=%t signals=%v",
 			tx.Operation, tx.FromAccountID, tx.ToAccountID, tx.Amount, a.Decision, a.Score, a.DryRun, ruleIDs)
 	}

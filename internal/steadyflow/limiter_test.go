@@ -89,3 +89,31 @@ func TestMiddleware_429Headers(t *testing.T) {
 		t.Fatalf("2nd: code=%d retry=%s", rec2.Code, rec2.Header().Get("Retry-After"))
 	}
 }
+
+func TestAdaptiveController_TightensOnFraudSpike(t *testing.T) {
+	ac := NewAdaptiveController(time.Minute, 2, 0.25, 30*time.Second)
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	ac.SetClock(func() time.Time { return now })
+
+	base := Rule{Algorithm: TokenBucket, Capacity: 20, RefillRate: 10}
+	if got := ac.AdjustRule("ip:1.2.3.4", base); got.Capacity != 20 {
+		t.Fatalf("expected unthrottled capacity 20, got %d", got.Capacity)
+	}
+
+	ac.RecordFraudSignal("ip:1.2.3.4")
+	if ac.IsThrottled("ip:1.2.3.4") {
+		t.Fatal("1 signal should not trip threshold 2")
+	}
+	if !ac.RecordFraudSignal("ip:1.2.3.4") {
+		t.Fatal("2nd signal should trip adaptive throttle")
+	}
+	adj := ac.AdjustRule("ip:1.2.3.4", base)
+	if adj.Capacity != 5 || adj.RefillRate != 2.5 {
+		t.Fatalf("expected tightened capacity=5 refill=2.5, got %+v", adj)
+	}
+
+	now = now.Add(31 * time.Second)
+	if ac.IsThrottled("ip:1.2.3.4") {
+		t.Fatal("expected cooldown to expire")
+	}
+}
