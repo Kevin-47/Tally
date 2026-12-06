@@ -20,6 +20,7 @@ import (
 	"github.com/mkmbhs/ledger/fraud"
 	"github.com/mkmbhs/ledger/internal/consumer"
 	"github.com/mkmbhs/ledger/inventory"
+	"github.com/mkmbhs/ledger/notification"
 	"github.com/mkmbhs/ledger/order"
 )
 
@@ -54,6 +55,13 @@ func WithOrderOrchestrator(ord *order.Orchestrator) HandlerOption {
 	}
 }
 
+// WithNotificationService enables the GET /v1/notifications endpoint.
+func WithNotificationService(notif *notification.Service) HandlerOption {
+	return func(h *handler) {
+		h.notif = notif
+	}
+}
+
 // NewHandler returns an http.Handler routing the ledger HTTP API to svc.
 func NewHandler(svc *ledger.Service, opts ...HandlerOption) http.Handler {
 	h := &handler{svc: svc}
@@ -85,16 +93,18 @@ func NewHandler(svc *ledger.Service, opts ...HandlerOption) http.Handler {
 	mux.HandleFunc("POST /v1/orders", h.placeOrder)
 	mux.HandleFunc("GET /v1/orders/{id}", h.getOrder)
 	mux.HandleFunc("POST /v1/orders/recover", h.recoverOrders)
+	mux.HandleFunc("GET /v1/notifications", h.listNotifications)
 	mux.HandleFunc("GET /healthz", h.healthz)
 	return mux
 }
 
 // handler binds the Service to the HTTP routes. It holds no state of its own.
 type handler struct {
-	svc *ledger.Service
-	dlq DLQManager
-	inv *inventory.Service
-	ord *order.Orchestrator
+	svc   *ledger.Service
+	dlq   DLQManager
+	inv   *inventory.Service
+	ord   *order.Orchestrator
+	notif *notification.Service
 }
 
 func (h *handler) createTransfer(w http.ResponseWriter, r *http.Request) {
@@ -563,6 +573,28 @@ func (h *handler) recoverOrders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"resumed": resumed})
+}
+
+func (h *handler) listNotifications(w http.ResponseWriter, r *http.Request) {
+	if h.notif == nil {
+		writeJSON(w, http.StatusNotImplemented, errorBody{Error: "notification service not configured", Code: "not_implemented"})
+		return
+	}
+	limit := 100
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	items, err := h.notif.List(r.Context(), limit)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if items == nil {
+		items = []notification.Record{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"notifications": items})
 }
 
 func (h *handler) healthz(w http.ResponseWriter, _ *http.Request) {

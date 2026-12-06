@@ -38,6 +38,7 @@ import (
 	"github.com/mkmbhs/ledger/internal/transport/rest"
 	"github.com/mkmbhs/ledger/inventory"
 	"github.com/mkmbhs/ledger/migrations"
+	"github.com/mkmbhs/ledger/notification"
 	"github.com/mkmbhs/ledger/order"
 	"github.com/mkmbhs/ledger/postgres"
 )
@@ -246,6 +247,8 @@ func run() error {
 		log.Printf("order recovery: resumed %d in-flight saga(s)", resumed)
 	}
 
+	notifSvc := notification.New(notification.NewPGStore(pool), nil, notification.ChannelEmail, "")
+
 	// HTTP: /metrics plus the REST API wrapped in the metrics middleware.
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", metrics.Handler())
@@ -254,6 +257,7 @@ func run() error {
 		rest.WithDLQManager(dlqMgr),
 		rest.WithInventoryService(invSvc),
 		rest.WithOrderOrchestrator(ordOrch),
+		rest.WithNotificationService(notifSvc),
 	)))
 	httpSrv := &http.Server{Addr: cfg.httpAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 

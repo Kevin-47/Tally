@@ -131,6 +131,20 @@ var (
 		},
 		[]string{"status"},
 	)
+	rateLimitRequests = factory.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "ledger_ratelimit_requests_total",
+			Help: "Total SteadyFlow rate-limit checks by algorithm, outcome, and backend.",
+		},
+		[]string{"algorithm", "outcome", "backend"},
+	)
+	notificationsTotal = factory.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "ledger_notifications_total",
+			Help: "Total notifications dispatched by channel and status.",
+		},
+		[]string{"channel", "status"},
+	)
 )
 
 // Handler returns the /metrics endpoint that exposes the private registry.
@@ -185,6 +199,16 @@ func AddInventoryExpired(n int) {
 // RecordOrderStatus counts an order's saga outcome.
 func RecordOrderStatus(status string) {
 	ordersTotal.WithLabelValues(status).Inc()
+}
+
+// RecordRateLimit counts a SteadyFlow rate-limit evaluation.
+func RecordRateLimit(algorithm, outcome, backend string) {
+	rateLimitRequests.WithLabelValues(algorithm, outcome, backend).Inc()
+}
+
+// RecordNotification counts a notification dispatch outcome.
+func RecordNotification(channel, status string) {
+	notificationsTotal.WithLabelValues(channel, status).Inc()
 }
 
 // HTTPMiddleware wraps next, counting every request and observing its latency,

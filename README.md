@@ -214,10 +214,10 @@ cmd/ledger/                 in-memory library demo
 - [x] **Phase 4 — Order Service, Saga Orchestrator & Redis** (`v0.6.0`): Persisted saga state machine (`order/`, `migrations/0008_orders_saga.sql`) with Redis distributed locks (`internal/redislock/` + Compose `redis:7-alpine`), startup crash recovery (`ResumeInFlight`), full compensations, and `/v1/orders` REST API.
 
 ### Next Up
-- [ ] **Phase 5 — API Gateway, SteadyFlow Rate Limiting & Notification Service**:
-  - **API Gateway** (`cmd/gateway/`): Single entry point with API-key/JWT auth, `X-Correlation-ID` propagation, and gateway-level `Idempotency-Key` enforcement.
-  - **SteadyFlow Rate Limiter** (`internal/ratelimit/`): Redis + Lua atomic Token Bucket / Sliding Window rate limiting per client/route with in-memory failover when Redis is unavailable.
-  - **Notification Service** (`notification/`): Idempotent Kafka consumer listening to `order.confirmed`, `order.rejected`, `order.payment_failed`, and `order.cancelled` events to dispatch webhook / email / SMS notifications with retry + DLQ.
+- [x] **Phase 5 — API Gateway, SteadyFlow Rate Limiting & Notification Service** (`v0.7.0`):
+  - **SteadyFlow Rate Limiter** (`internal/steadyflow/`, adapted from [`Kevin-47/steady-flow`](https://github.com/Kevin-47/steady-flow)): Redis + Lua atomic **Token Bucket**, **Fixed Window**, and **Sliding Window** with automatic in-memory failover and `X-RateLimit-*` / `429` headers.
+  - **API Gateway** (`internal/gateway/`, `cmd/gateway/` on `:8081`): Edge reverse proxy with API-key auth (`X-API-Key` / Bearer), SteadyFlow rate limiting, `X-Correlation-ID` propagation, and gateway-level `Idempotency-Key` enforcement.
+  - **Notification Service** (`notification/`, `cmd/notifier/`, `migrations/0009_notifications.sql`): Idempotent Kafka consumer (`processed_events` + `.dlq`) dispatching HMAC-signed webhooks and email/SMS notifications on `order.*` events, exposed via `GET /v1/notifications`.
 - [ ] **Phase 6 — Observability, Reconciliation & Schemas**:
   - **OpenTelemetry** distributed tracing across HTTP, Redis, Postgres, and Kafka (`trace_id` exported to Grafana Tempo / Jaeger).
   - **ClickHouse** analytics sink for scored transactions and real-time fraud/checkout dashboards.

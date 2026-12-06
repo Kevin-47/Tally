@@ -14,11 +14,15 @@ COPY . .
 # service just overrides the entrypoint to /ledger-consumer.
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /ledger-server   ./cmd/server
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /ledger-consumer ./cmd/consumer
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /ledger-gateway  ./cmd/gateway
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /ledger-notifier ./cmd/notifier
 
 # --- run stage ---
 FROM gcr.io/distroless/static:nonroot
 COPY --from=build /ledger-server   /ledger-server
 COPY --from=build /ledger-consumer /ledger-consumer
+COPY --from=build /ledger-gateway  /ledger-gateway
+COPY --from=build /ledger-notifier /ledger-notifier
 USER nonroot:nonroot
-EXPOSE 8080 9090
+EXPOSE 8080 8081 9090
 ENTRYPOINT ["/ledger-server"]

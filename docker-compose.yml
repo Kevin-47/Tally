@@ -62,6 +62,35 @@ services:
       redis:
         condition: service_healthy
 
+  gateway:
+    build: .
+    entrypoint: ["/ledger-gateway"]
+    environment:
+      GATEWAY_ADDR: ":8081"
+      UPSTREAM_URL: http://app:8080
+      REDIS_ADDR: redis:6379
+    ports:
+      - "8081:8081"
+    depends_on:
+      app:
+        condition: service_started
+      redis:
+        condition: service_healthy
+
+  notifier:
+    build: .
+    entrypoint: ["/ledger-notifier"]
+    environment:
+      DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger?sslmode=disable
+      KAFKA_BROKERS: redpanda:9092
+      KAFKA_TOPIC: ledger.transfers
+      NOTIFIER_GROUP: payments-notifier
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+
   # Example downstream consumer of the transfer.posted events. Opt-in:
   #   docker compose --profile tools up consumer
   # then POST a transfer over REST and watch the event print in its logs.
