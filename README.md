@@ -32,6 +32,25 @@ docker compose up -d --build          # full stack: Postgres, Redpanda, Redis, P
 
 ---
 
+## Live Verification & Screenshots
+
+### 1. Concurrent Load Test (`INVARIANT OK — 718 req/s`)
+32 concurrent workers executing 7,185 transfers against PostgreSQL (`p50: 39.4ms`, `p99: 222.4ms`) with zero lost updates and exact money conservation (`sum=50000000`):
+
+![Concurrent Load Test Result](docs/loadtest-result.png)
+
+### 2. Ops Web Console (`GET /console`)
+Live operational dashboard showing **Ledger Reconciliation** (`clean`, `7,188` transfers & `55` accounts checked, `0` mismatches), **Fraud Pre-Check** (`score: 90`, `block`), **Order Saga Checkout** (`CONFIRMED`), **Notifications**, and **Event Schema Registry (`v1`)**:
+
+![Ops Web Console](docs/ops-console.jpg)
+
+### 3. Grafana Observability Dashboard (`:3000`)
+Real-time throughput, p99 request latency, transactional outbox backlog draining to `0`, and outbox lag:
+
+![Grafana Ledger Dashboard](docs/grafana-ledger.png)
+
+---
+
 ## Tech Stack
 
 | Layer | Technology | Role in `payments-platform-core` | Status |
